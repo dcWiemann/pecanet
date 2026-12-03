@@ -13,6 +13,16 @@ Supported features include single- and multi-phase circuits (including the synch
 
 ## Installation
 
+PECANET needs Python 3.10 or newer.
+
+### From PyPI
+
+```bash
+python -m pip install pecanet
+# optional: pypowsybl load-flow backend (large binary wheel)
+python -m pip install "pecanet[powsybl]"
+```
+
 ### From source
 
 ```bash

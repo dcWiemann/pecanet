@@ -44,6 +44,35 @@
 - Cloud sessions (claude.ai/code, `CLAUDE_CODE_REMOTE=true`): there is no venv. The cloud environment's
   setup script installs the dependencies into the system `python3`, so use `python3` directly.
 
+## Packaging and release
+- The package is published on PyPI as `pecanet` (same name as the import). `pyproject.toml` holds all
+  packaging metadata; there is no `setup.py` / `setup.cfg`.
+- The version lives in exactly one place: `__version__` in `pecanet/__init__.py`. `pyproject.toml` declares
+  `dynamic = ["version"]` and reads it from there (`[tool.setuptools.dynamic]`, read statically from the
+  source, so building needs no dependencies installed). Never add a second version string.
+- License metadata follows PEP 639: the SPDX expression `license = "Apache-2.0"` plus
+  `license-files = ["LICENSE", "NOTICE"]` (no `License ::` classifier, which setuptools rejects next to the
+  expression). Hence `requires = ["setuptools>=77"]` in `[build-system]`.
+- The distributions ship the `pecanet` package only: `[tool.setuptools.packages.find]` keeps `tests/`,
+  `performance/` and `examples/` out of the wheel, and `MANIFEST.in` (`prune tests`) keeps the test modules
+  out of the sdist, where they could not run without `test_data/`.
+- The `Programming Language :: Python :: 3.x` classifiers are a claim about the versions the suite is run on
+  (3.10-3.13, the matrix of the release workflow). Extend the classifiers and that matrix together.
+- Build and check locally: `python3 -m pip install build twine && python3 -m build &&
+  python3 -m twine check --strict dist/*`.
+- Releasing: bump `__version__` in `pecanet/__init__.py`, push, then publish a GitHub release tagged
+  `v<version>` (`v0.1.0` for version `0.1.0`). `.github/workflows/release.yml` runs the suite on Python
+  3.10-3.13, builds and checks the distributions, verifies that the tag matches `__version__`, imports the
+  built wheel, and uploads to PyPI. A manual run of the workflow ("Run workflow" on the Actions tab) builds
+  and checks without uploading, or uploads to TestPyPI for a rehearsal. A file on PyPI can be deleted but
+  never replaced, so a botched upload needs a new version number.
+- The upload uses PyPI trusted publishing (OIDC), so no API token is stored in the repo. Set up once per
+  index, outside the repo: a pending publisher on PyPI (<https://pypi.org/manage/account/publishing/>) for
+  project `pecanet`, owner `dcWiemann`, repository `pecanet`, workflow `release.yml`, environment `pypi`
+  (the PyPI account needs 2FA); plus a GitHub environment of that name under Settings -> Environments, whose
+  protection rules decide who may release. Same again on test.pypi.org with environment `testpypi` for
+  rehearsals (a separate account).
+
 ## Tests
 - Run tests from the repo root: `python3 -m pytest tests/`. The package does not need to be installed;
   running from the repo root puts `pecanet` on the import path. `testpaths = ["tests"]` in `pyproject.toml`
