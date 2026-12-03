@@ -13,6 +13,16 @@ Supported features include single- and multi-phase circuits (including the synch
 
 ## Installation
 
+PECANET needs Python 3.10 or newer.
+
+### From PyPI
+
+```bash
+python -m pip install pecanet
+# optional: pypowsybl load-flow backend (large binary wheel)
+python -m pip install "pecanet[powsybl]"
+```
+
 ### From source
 
 ```bash
@@ -500,6 +510,47 @@ print(grid.get_bus("B2").solution.v_pu)    # solved values live on the model, to
 ```
 
   Generator units with a voltage set-point (`v_pu`) regulate voltage (PV), the others hold P/Q; `Bus.is_slack` pins the slack bus. The adapter tests in `tests/test_powsybl_adapter.py` skip automatically when `pypowsybl` is not installed.
+
+## Releasing
+
+The package is published on PyPI as [`pecanet`](https://pypi.org/project/pecanet/) by
+`.github/workflows/release.yml`, which uses PyPI
+[trusted publishing](https://docs.pypi.org/trusted-publishers/): the upload is authorized by a
+short-lived OIDC token from GitHub Actions, so no API token is stored in the repository.
+
+One-time setup, once per index:
+
+1. On PyPI (<https://pypi.org/manage/account/publishing/>), add a *pending publisher* for the
+   project name `pecanet`: owner `dcWiemann`, repository `pecanet`, workflow `release.yml`,
+   environment `pypi`. The PyPI account needs 2FA enabled. Repeat on
+   [TestPyPI](https://test.pypi.org/manage/account/publishing/) with environment `testpypi` if
+   you want to rehearse there (TestPyPI is a separate account).
+2. On GitHub, create the environments `pypi` and, for rehearsals, `testpypi`
+   (Settings -> Environments), and add deployment protection rules there if the upload should
+   need an approval.
+
+For each release:
+
+1. Bump `__version__` in `pecanet/__init__.py`. It is the only place the version is written;
+   `pyproject.toml` reads it from there (`[tool.setuptools.dynamic]`).
+2. Commit and push the bump.
+3. Optional rehearsal: Actions -> Release -> "Run workflow", with the package index set to
+   `testpypi`.
+4. Publish a GitHub release whose tag is `v<version>` (`v0.1.0` for version `0.1.0`). The
+   workflow then runs the test suite on Python 3.10-3.13, builds the sdist and the wheel,
+   checks that the tag matches `__version__`, imports the built wheel, and uploads both files
+   to PyPI.
+
+A file on PyPI can be deleted but never replaced, so a botched upload needs a new version
+number; rehearse on TestPyPI when in doubt.
+
+To build and check the distributions locally:
+
+```bash
+python -m pip install build twine
+python -m build                       # writes dist/pecanet-<version>.tar.gz and ...-py3-none-any.whl
+python -m twine check --strict dist/*
+```
 
 ## License
 

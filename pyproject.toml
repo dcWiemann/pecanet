@@ -1,14 +1,46 @@
 [build-system]
-requires = ["setuptools>=64"]
+# setuptools >= 77 understands the PEP 639 license metadata below (SPDX `license` string and
+# `license-files`); older versions would reject it.
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "pecanet"
-version = "0.1.0"
-description = "PECANET Circuit Simulation Package"
+# Single source of truth: __version__ in pecanet/__init__.py (see [tool.setuptools.dynamic]).
+dynamic = ["version"]
+description = "Simulation of power electronics, control and networks in Python"
 authors = [{name = "Dorothea C. Wiemann"}]
 readme = "README.md"
+license = "Apache-2.0"
+# Shipped in the sdist and in the wheel's .dist-info; NOTICE is required by Apache-2.0 §4(d).
+license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.10"
+keywords = [
+    "power electronics",
+    "power systems",
+    "circuit simulation",
+    "control systems",
+    "state-space",
+    "small-signal analysis",
+    "load flow",
+]
+# No "License ::" classifier: PEP 639 replaces it with the SPDX `license` expression above,
+# and setuptools rejects both together.
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Science/Research",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    # The versions the test suite is run on; `requires-python` allows newer ones too.
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Topic :: Scientific/Engineering :: Electronic Design Automation (EDA)",
+]
 dependencies = [
     # Every dependency needs a version requirement: GitHub's dependency graph (Dependabot
     # alerts) skips the ones without. The minimums of numpy, pandas, sympy, scipy, networkx
@@ -34,6 +66,17 @@ test = [
 powsybl = [
     "pypowsybl>=1.16,<2"
 ]
+
+# Shown in the sidebar of the PyPI project page.
+[project.urls]
+Homepage = "https://github.com/dcWiemann/pecanet"
+Repository = "https://github.com/dcWiemann/pecanet"
+Issues = "https://github.com/dcWiemann/pecanet/issues"
+Changelog = "https://github.com/dcWiemann/pecanet/releases"
+
+[tool.setuptools.dynamic]
+# Read statically from the module source (no import, so building needs no dependencies).
+version = {attr = "pecanet.__version__"}
 
 [tool.setuptools.packages.find]
 # Ship only the pecanet package (not tests/ or performance/).

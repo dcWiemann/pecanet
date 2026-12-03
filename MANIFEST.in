@@ -1,0 +1,6 @@
+# The sdist ships the pecanet package plus README.md, LICENSE, NOTICE and pyproject.toml
+# (same intent as [tool.setuptools.packages.find] in pyproject.toml). setuptools' default
+# sdist template would also add tests/test_*.py, but not the test_data/ JSON files they read
+# from the working directory, so the shipped copies could not run; the tests live in the
+# GitHub repository instead.
+prune tests
