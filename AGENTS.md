@@ -60,10 +60,18 @@
   (3.10-3.13, the matrix of the release workflow). Extend the classifiers and that matrix together.
 - Build and check locally: `python3 -m pip install build twine && python3 -m build &&
   python3 -m twine check --strict dist/*`.
-- Releasing (procedure in the README's "Releasing" section): bump `__version__`, push, then publish a GitHub
-  release tagged `v<version>`. `.github/workflows/release.yml` runs the suite on Python 3.10-3.13, builds and
-  checks the distributions, verifies that the tag matches `__version__`, and uploads to PyPI via trusted
-  publishing (OIDC, no API token in the repo); a manual run can upload to TestPyPI instead.
+- Releasing: bump `__version__` in `pecanet/__init__.py`, push, then publish a GitHub release tagged
+  `v<version>` (`v0.1.0` for version `0.1.0`). `.github/workflows/release.yml` runs the suite on Python
+  3.10-3.13, builds and checks the distributions, verifies that the tag matches `__version__`, imports the
+  built wheel, and uploads to PyPI. A manual run of the workflow ("Run workflow" on the Actions tab) builds
+  and checks without uploading, or uploads to TestPyPI for a rehearsal. A file on PyPI can be deleted but
+  never replaced, so a botched upload needs a new version number.
+- The upload uses PyPI trusted publishing (OIDC), so no API token is stored in the repo. Set up once per
+  index, outside the repo: a pending publisher on PyPI (<https://pypi.org/manage/account/publishing/>) for
+  project `pecanet`, owner `dcWiemann`, repository `pecanet`, workflow `release.yml`, environment `pypi`
+  (the PyPI account needs 2FA); plus a GitHub environment of that name under Settings -> Environments, whose
+  protection rules decide who may release. Same again on test.pypi.org with environment `testpypi` for
+  rehearsals (a separate account).
 
 ## Tests
 - Run tests from the repo root: `python3 -m pytest tests/`. The package does not need to be installed;
