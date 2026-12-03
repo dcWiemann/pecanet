@@ -1,0 +1,628 @@
+"""Zero-crossing (event) detection for diode commutations in Engine.solve_ode.
+
+The engine locates the instant at which a diode slack (ElectricalODE.diode_event_values)
+crosses zero on the solver's dense output, truncates the step there, decides the
+new conduction modes just past the root and restarts the solver. These tests
+cover the engine machinery on a duck-typed ODE, the diode slack definition on
+small circuits, and end-to-end commutations on half-wave and full-bridge
+rectifiers, where every commutation satisfies an exact analytic condition.
+"""
+
+import json
+import logging
+from math import pi
+
+import numpy as np
+import pytest
+
+from pecanet.electrical import (
+    Capacitor,
+    Diode,
+    Inductor,
+    Resistor,
+    VoltageSource,
+    ElectricalModel,
+    ElectricalODE,
+)
+from pecanet.control import CosineSource, OutPort, ControlModel
+from pecanet.engine import Engine, EngineSettings
+from pecanet.io import ParserJson
+
+
+# ---------------------------------------------------------------------------
+# Engine machinery on a duck-typed ODE (no circuit)
+# ---------------------------------------------------------------------------
+
+
+class _RampODE:
+    """Scalar ODE with one event: ``x' = +1`` until ``x`` reaches 0.5, then ``x' = -1``.
+
+    The event function is the consistency slack ``0.5 - x`` of mode 0; in mode 1 it
+    is a positive constant (the mode never ends).
+    """
+
+    event_names = ["x_half"]
+
+    def __init__(self):
+        self.initialized = True
+        self.mode = 0
+        self.update_calls = []
+
+    def initialize(self):
+        """Nothing to build."""
+        self.initialized = True
+
+    @property
+    def x_init(self):
+        """Start at x = 0."""
+        return [0.0]
+
+    def evaluate_sources(self, t):
+        """No sources."""
+        return []
+
+    def dynamics(self, t, x):
+        """Ramp up in mode 0, ramp down in mode 1."""
+        return np.array([1.0 if self.mode == 0 else -1.0])
+
+    def output(self, t, x, u):
+        """Single output: the state itself."""
+        return np.array([x[0]])
+
+    def update(self, t, x, u):
+        """Latch into mode 1 once the probe state is beyond 0.5."""
+        self.update_calls.append((t, float(x[0])))
+        new_mode = 1 if (self.mode == 1 or x[0] > 0.5) else 0
+        changed = new_mode != self.mode
+        self.mode = new_mode
+        return changed
+
+    def event_values(self, t, x, u):
+        """Slack of the current mode."""
+        if self.mode == 0:
+            return np.array([0.5 - x[0]])
+        return np.array([1.0])
+
+
+class _ChatteringODE(_RampODE):
+    """Sliding mode: both modes are inconsistent on the other side of x = 0.5.
+
+    Mode 0 ramps up with slack ``0.5 - x``; mode 1 ramps down with slack
+    ``x - 0.5``. Every restart crosses again at the same instant.
+    """
+
+    def update(self, t, x, u):
+        self.update_calls.append((t, float(x[0])))
+        new_mode = 1 if x[0] > 0.5 else 0
+        changed = new_mode != self.mode
+        self.mode = new_mode
+        return changed
+
+    def event_values(self, t, x, u):
+        if self.mode == 0:
+            return np.array([0.5 - x[0]])
+        return np.array([x[0] - 0.5])
+
+
+class _StubbornODE(_RampODE):
+    """The slack crosses zero but ``update()`` never changes the mode."""
+
+    def update(self, t, x, u):
+        self.update_calls.append((t, float(x[0])))
+        return False
+
+
+def _fake_engine():
+    """Engine instance whose model is irrelevant (solve_ode only needs settings)."""
+    engine = Engine.__new__(Engine)
+    engine.settings = EngineSettings()
+    return engine
+
+
+def test_event_is_located_to_root_precision_and_solver_restarts():
+    """The ramp crossing at t = 0.5 is located exactly and both limits are recorded."""
+    engine = _fake_engine()
+    engine.settings.max_step_size = 0.3  # steps straddle the crossing by a wide margin
+    ode = _RampODE()
+    result = engine.solve_ode(ode, (0.0, 1.0))
+
+    assert result["success"] is True
+    assert result["event_names"] == ["x_half"]
+    assert len(result["t_events"]) == 1
+    t_e = result["t_events"][0]
+    assert abs(t_e - 0.5) < 1e-12
+    assert result["event_idx"][0].tolist() == [0]
+
+    t = result["t"]
+    x = result["y"][0]
+    assert np.all(np.diff(t) >= 0.0)
+    rows = np.flatnonzero(t == t_e)
+    assert rows.size == 2, "left and right limit are recorded at the event"
+    assert np.allclose(x[rows], 0.5, atol=1e-12)
+    # No overshoot of the old mode past the event is recorded
+    assert x.max() <= 0.5 + 1e-12
+    # Mode 1 ramps down from the event: x(1) = 0.5 - 0.5
+    assert abs(x[-1] - 0.0) < 1e-9
+    # The mode was decided past the root, where the slack is unambiguously negative:
+    # the first update() call beyond 0.5 is the probe, just after t_e
+    probe_t, probe_x = next((t_u, x_u) for t_u, x_u in ode.update_calls if x_u > 0.5)
+    assert t_e < probe_t < t_e + 0.1 * engine.settings.max_step_size
+
+
+def test_sliding_mode_is_integrated_at_step_resolution(caplog):
+    """Modes that alternate at one instant are stepped through instead of looping forever.
+
+    Both vector fields point at x = 0.5, so no consistent mode exists on the
+    surface. The engine integrates one step in the current mode whenever the
+    same event repeats at an instant, which keeps the state within one step of
+    the surface (a Filippov-like chatter) and makes time advance.
+    """
+    engine = _fake_engine()
+    engine.settings.max_step_size = 0.3
+    with caplog.at_level(logging.INFO):
+        result = engine.solve_ode(_ChatteringODE(), (0.0, 1.0))
+    assert result["success"] is True
+    t = result["t"]
+    x = result["y"][0]
+    assert t[-1] >= 1.0
+    assert len(result["t_events"]) > 2
+    after = x[t > 0.5 + 1e-9]
+    assert after.size > 0
+    assert np.max(np.abs(after - 0.5)) <= engine.settings.max_step_size
+    assert any("Sliding mode" in rec.message for rec in caplog.records)
+
+
+def test_crossing_without_mode_change_falls_back_to_plain_step(caplog):
+    """When update() keeps the mode the step is accepted as is and an info message is logged."""
+    engine = _fake_engine()
+    engine.settings.max_step_size = 0.3
+    with caplog.at_level(logging.INFO):
+        result = engine.solve_ode(_StubbornODE(), (0.0, 1.0))
+    assert result["success"] is True
+    assert len(result["t_events"]) == 0
+    assert abs(result["y"][0][-1] - 1.0) < 1e-9
+    assert any("did not change the mode" in rec.message for rec in caplog.records)
+
+
+def test_event_detection_can_be_switched_off():
+    """With event_detection off the mode still flips, but only at a step end."""
+    engine = _fake_engine()
+    engine.settings.max_step_size = 0.3
+    engine.settings.event_detection = False
+    result = engine.solve_ode(_RampODE(), (0.0, 1.0))
+    assert result["success"] is True
+    assert len(result["t_events"]) == 0
+    t = result["t"]
+    x = result["y"][0]
+    # The flip happens at the end of the step that crossed 0.5, with two rows there
+    duplicates = t[1:][np.diff(t) == 0.0]
+    assert duplicates.size == 1
+    assert duplicates[0] > 0.5
+    assert x.max() > 0.5 + 1e-3
+
+
+# ---------------------------------------------------------------------------
+# Diode slack definition on small circuits
+# ---------------------------------------------------------------------------
+
+
+def _vrd_engine(v_input: float):
+    """Voltage source, 1 Ohm resistor and a diode in series (no states)."""
+    model = ElectricalModel("vrd")
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource("V1", voltage=v_input), [1, 0])
+    model.add_component(Resistor("R1", 1.0), [1, 2])
+    model.add_component(Diode("D1"), [2, 0])
+    model.initialize()
+    engine = Engine(model)
+    engine.initialize(initial_conditions=None, initial_inputs=np.array([v_input]))
+    return engine
+
+
+def test_blocking_diode_slack_is_its_reverse_voltage():
+    """Blocking and reverse biased: slack = -v_D ≈ |v| > 0; forward biased: ≈ -v < 0.
+
+    The 1e5 Ohm shunt of the LCP model forms a divider with the 1 Ohm series
+    resistor, hence the 1e-5 relative deviation from the ideal value.
+    """
+    engine = _vrd_engine(-5.0)
+    ode: ElectricalODE = engine.electrical_ode
+    diode = engine.electrical_model.components.diodes[0]
+    assert ode.event_names == ["D1"]
+    assert diode.get_control_value().tolist() == [False]
+    x = np.zeros(0)
+    g = ode.event_values(0.0, x, np.array([-5.0]))
+    assert g.shape == (1,)
+    assert g[0] == pytest.approx(5.0, rel=1e-4)
+    g = ode.event_values(0.0, x, np.array([5.0]))
+    assert g[0] == pytest.approx(-5.0, rel=1e-4)
+
+
+def test_conducting_diode_slack_is_its_current():
+    """Conducting and forward biased: slack = i_D = v/R exactly (the shunt carries nothing)."""
+    engine = _vrd_engine(5.0)
+    ode: ElectricalODE = engine.electrical_ode
+    diode = engine.electrical_model.components.diodes[0]
+    assert diode.get_control_value().tolist() == [True]
+    g = ode.event_values(0.0, np.zeros(0), np.array([5.0]))
+    assert g[0] == pytest.approx(5.0, rel=1e-9)
+    # Reverse bias while conducting: negative current, the mode must end
+    g = ode.event_values(0.0, np.zeros(0), np.array([-5.0]))
+    assert g[0] == pytest.approx(-5.0, rel=1e-9)
+
+
+def test_update_redefines_the_slack():
+    """After update() flips the diode the slack is evaluated in the new mode."""
+    engine = _vrd_engine(-5.0)
+    ode: ElectricalODE = engine.electrical_ode
+    assert ode.event_values(0.0, np.zeros(0), np.array([5.0]))[0] < 0.0
+    assert ode.update(0.0, np.zeros(0), np.array([5.0])) is True
+    assert engine.electrical_model.components.diodes[0].get_control_value().tolist() == [True]
+    assert ode.event_values(0.0, np.zeros(0), np.array([5.0]))[0] == pytest.approx(5.0, rel=1e-9)
+
+
+def _vvrd_ode():
+    """Two opposing 1 V sources, a 1 Ohm resistor and a diode in series (no states).
+
+    The diode sees the difference ``V1 - V2`` of two inputs of order 1 V, so a
+    forward bias of one ulp of 1 V is within the rounding of that difference.
+    """
+    model = ElectricalModel("vvrd")
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource("V1", voltage=1.0), [1, 0])
+    model.add_component(VoltageSource("V2", voltage=1.0), [1, 2])
+    model.add_component(Resistor("R1", 1.0), [2, 3])
+    model.add_component(Diode("D1"), [3, 0])
+    model.initialize()
+    ode = ElectricalODE(model)
+    ode.initialize(initial_input_values=np.array([1.0, 1.0]))
+    return ode, model.components.diodes[0]
+
+
+def test_slack_within_rounding_keeps_the_mode_and_beyond_rounding_flips_it():
+    """The mode changes for a forward bias beyond the rounding of the slack, and only then.
+
+    One ulp of the 1 V inputs is within the rounding of ``V1 - V2``, so the
+    blocking mode is still consistent and is kept. 1e-12 V is far beyond that
+    rounding and turns the diode on, with the 1e-12 A it then carries.
+    """
+    ode, diode = _vvrd_ode()
+    x = np.zeros(0)
+    assert ode.update(0.0, x, np.array([1.0, 1.001])) is True     # first update: reverse biased
+    assert diode.get_control_value().tolist() == [False]
+    one_ulp = np.array([np.nextafter(1.0, 2.0), 1.0])
+    assert ode.diode_event_values(x, one_ulp)[0] < 0.0
+    assert ode.update(0.0, x, one_ulp) is False
+    assert diode.get_control_value().tolist() == [False]
+    forward = np.array([1.0 + 1e-12, 1.0])
+    assert ode.update(0.0, x, forward) is True
+    assert diode.get_control_value().tolist() == [True]
+    assert ode.diode_event_values(x, forward)[0] == pytest.approx(1e-12, rel=1e-3)
+
+
+def _bridge_lc_ode():
+    """ElectricalODE of a bridge into R1 (1 kOhm) || (L1 -> C1), the validation rectifier's power stage.
+
+    R1 sits across the bridge output, the 2.3 mH choke L1 leads to the 10 mF C1.
+    The 1e5 Ohm diode shunts of the LCP model give its matrix entries of 2.5e4 Ohm.
+    """
+    model = ElectricalModel("bridge_lc")
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource(name="Vac", voltage=0.0), p=1, n=2)
+    model.add_component(Diode(name="D1"), p=1, n=3)
+    model.add_component(Diode(name="D2"), p=2, n=3)
+    model.add_component(Diode(name="D3"), p=0, n=1)
+    model.add_component(Diode(name="D4"), p=0, n=2)
+    model.add_component(Inductor(name="L1", inductance=0.0023), p=3, n=4)
+    model.add_component(Resistor(name="R1", resistance=1000.0), p=3, n=0)
+    model.add_component(Capacitor(name="C1", capacitance=1e-2), p=4, n=0)
+    ode = ElectricalODE(model)
+    ode.initialize()
+    return ode, model
+
+
+def test_bridge_turns_on_at_a_forward_bias_far_below_event_tol():
+    """A forward bias of 2e-7 V across the bridge turns D1 and D4 on.
+
+    Through the 1e5 Ohm shunts of the LCP model the pair then carries only about
+    4e-10 A. A fixed LCP resolution of 1e-8 A zeroed that current and left the
+    pair blocking at a reverse voltage of -2e-7 V, a mode that contradicts its
+    own slack.
+    """
+    ode, model = _bridge_lc_ode()
+    names = [diode.name for diode in model.components.diodes]
+    x = np.zeros(len(ode.state_vars))  # no choke current
+    u = np.array([4e-7])               # V_ac forward biases D1 and D4 by 2e-7 V each
+    assert ode.update(0.0, x, u) is True
+    assert {diode.name for diode in model.components.diodes if diode.get_control_value()} == {"D1", "D4"}
+    g = ode.diode_event_values(x, u)
+    assert [g[names.index("D1")], g[names.index("D4")]] == pytest.approx([4.04e-10, 4.04e-10], rel=1e-2)
+    assert np.all(g >= 0.0)
+
+
+def test_rounding_tie_keeps_the_current_mode():
+    """Diodes whose current and reverse voltage are both zero keep their mode.
+
+    At zero source voltage and zero choke current every slack of the bridge is
+    exactly zero, so conducting and blocking are both consistent. The LCP returns
+    the trivial all-blocking solution; the conducting pair keeps conducting
+    instead of switching on the strength of a zero.
+    """
+    ode, model = _bridge_lc_ode()
+    for diode in model.components.diodes:
+        diode.set_control_value(diode.name in ("D1", "D4"))
+    x = np.zeros(len(ode.state_vars))
+    ode.update(0.0, x, np.zeros(1))  # first update: the LCP decides
+    assert {diode.name for diode in model.components.diodes if diode.get_control_value()} == {"D1", "D4"}
+
+
+def test_lcp_runs_only_on_first_update_switch_toggle_and_inconsistent_modes(monkeypatch):
+    """Ordinary update() calls keep the diode modes without solving the LCP.
+
+    Circuit: V1 -> S1 -> R1 -> D1 -> ground. The LCP has to run on the first
+    update, when the switch toggles, and when a slack reports an inconsistent
+    mode (here: the source reverses while the diode conducts); every other call
+    is answered by the memoized slack check.
+    """
+    from pecanet.electrical import PowerSwitch
+
+    model = ElectricalModel("vsrd")
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource("V1", voltage=5.0), [1, 0])
+    model.add_component(PowerSwitch("S1", switch_time=1.0), [1, 2])
+    model.add_component(Resistor("R1", 1.0), [2, 3])
+    model.add_component(Diode("D1"), [3, 0])
+    model.initialize()
+    ode = ElectricalODE(model)
+    ode.initialize(initial_input_values=np.array([5.0]))
+
+    calls = []
+    original = ElectricalODE.detect_diode_states
+
+    def counting(self, *args, **kwargs):
+        calls.append(args)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ElectricalODE, "detect_diode_states", counting)
+    x = np.zeros(0)
+    u = np.array([5.0])
+    diode = model.components.diodes[0]
+
+    assert ode.update(0.0, x, u, sw=[0]) is True          # first update: LCP
+    assert len(calls) == 1
+    assert ode.update(0.1, x, u, sw=[0]) is False         # ordinary step: no LCP
+    assert ode.update(0.2, x, u, sw=[0]) is False
+    assert len(calls) == 1
+    assert ode.update(1.0, x, u, sw=[1]) is True          # switch toggled: LCP, diode turns on
+    assert len(calls) == 2
+    assert diode.get_control_value().tolist() == [True]
+    assert ode.update(1.1, x, u, sw=[1]) is False         # ordinary step: no LCP
+    assert len(calls) == 2
+    assert ode.update(1.2, x, np.array([-5.0]), sw=[1]) is True   # slack < 0: LCP, diode turns off
+    assert len(calls) == 3
+    assert diode.get_control_value().tolist() == [False]
+
+
+def test_lcp_count_in_a_run_equals_start_plus_events(monkeypatch):
+    """Over a whole run the LCP is solved at the start and once per located event (probe).
+
+    The start costs two solves: the SystemODE initializes its own ElectricalODE
+    lazily inside solve_ode (initial modes from the model's initial inputs) and
+    the first update() decides the modes at the actual (t0, x0, u0).
+    """
+    em, cm = _halfwave_rc_models()
+    engine = Engine(em, cm)
+    engine.initialize()
+    engine.settings.max_step_size = 1e-3
+
+    calls = []
+    original = ElectricalODE.detect_diode_states
+
+    def counting(self, *args, **kwargs):
+        calls.append(args)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(ElectricalODE, "detect_diode_states", counting)
+    result = engine.run_simulation(t_span=(0.0, 0.1))
+    assert result["success"] is True
+    # Nine commutations after t = 0 (see test_halfwave_rectifier_commutations_are_exact)
+    assert len(result["t_events"][result["t_events"] > 0.0]) == 9
+    assert len(result["t"]) > 100
+    assert len(calls) == 2 + len(result["t_events"])
+
+
+def test_circuit_without_diodes_has_no_events():
+    """An RLC circuit declares no event functions."""
+    with open("test_data/test_rlc.json", "r") as f:
+        graph, _ = ParserJson().parse(json.load(f))
+    ode = ElectricalODE(ElectricalModel("rlc", graph))
+    ode.initialize()
+    assert ode.event_names == []
+    g = ode.event_values(0.0, np.zeros(len(ode.state_vars)), np.zeros(len(ode.input_vars)))
+    assert g.shape == (0,)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end: rectifiers driven by a sine source
+# ---------------------------------------------------------------------------
+
+_F_GRID = 50.0
+
+
+def _sine_control(port_name: str, amplitude: float = 1.0) -> ControlModel:
+    """Control model driving ``port_name`` with ``amplitude * sin(2 pi f t)``."""
+    cm = ControlModel(f"{port_name}_ctrl")
+    src = CosineSource(name="src", amplitude=amplitude, omega=2 * pi * _F_GRID, phase=-pi / 2)
+    port = OutPort(name=port_name)
+    cm.add_block([src, port])
+    cm.connect(from_block=src, from_outport=0, to_block=port, to_inport=0)
+    return cm
+
+
+def _halfwave_rc_models(R_s=1.0, C=1e-3, R_load=10.0):
+    """sin(2 pi 50 t) -> D1 -> Rs -> (C1 || Rl) -> ground; one state v_C."""
+    em = ElectricalModel("halfwave")
+    em.add_node(0, is_ground=True)
+    v = VoltageSource(name="Vac", voltage=0.0)
+    v.control_port_name = "Vac_port"
+    em.add_component(v, p=1, n=0)
+    em.add_component(Diode(name="D1"), p=1, n=2)
+    em.add_component(Resistor(name="Rs", resistance=R_s), p=2, n=3)
+    em.add_component(Capacitor(name="C1", capacitance=C), p=3, n=0)
+    em.add_component(Resistor(name="Rl", resistance=R_load), p=3, n=0)
+    return em, _sine_control("Vac_port")
+
+
+def _bridge_rc_models(R_s=1.0, C=1e-3, R_load=10.0):
+    """Full bridge D1..D4 fed by sin(2 pi 50 t), series Rs into C1 || Rl (damped, no sliding regime)."""
+    em = ElectricalModel("bridge")
+    em.add_node(0, is_ground=True)
+    v = VoltageSource(name="Vac", voltage=0.0)
+    v.control_port_name = "Vac_port"
+    em.add_component(v, p=1, n=2)
+    em.add_component(Diode(name="D1"), p=1, n=3)
+    em.add_component(Diode(name="D2"), p=2, n=3)
+    em.add_component(Diode(name="D3"), p=0, n=1)
+    em.add_component(Diode(name="D4"), p=0, n=2)
+    em.add_component(Resistor(name="Rs", resistance=R_s), p=3, n=4)
+    em.add_component(Capacitor(name="C1", capacitance=C), p=4, n=0)
+    em.add_component(Resistor(name="Rl", resistance=R_load), p=4, n=0)
+    return em, _sine_control("Vac_port")
+
+
+def _run(models, t_end: float, event_detection: bool = True, max_step: float = 1e-3):
+    """Initialize an Engine on ``models`` and run it to ``t_end``."""
+    em, cm = models
+    engine = Engine(em, cm)
+    engine.initialize()
+    engine.settings.max_step_size = max_step
+    engine.settings.event_detection = event_detection
+    result = engine.run_simulation(t_span=(0.0, t_end))
+    assert result["success"] is True
+    return engine, result
+
+
+def _state_at_events(result, state_row: int):
+    """Value of state ``state_row`` at the left-limit row of every event."""
+    t = result["t"]
+    values = []
+    for t_e in result["t_events"]:
+        rows = np.flatnonzero(t == t_e)
+        assert rows.size == 2, "two rows (left/right limit) per event"
+        values.append(result["y"][state_row][rows[0]])
+    return np.asarray(values)
+
+
+def test_halfwave_rectifier_commutations_are_exact():
+    """Every commutation of the R-C half-wave rectifier happens where v_in = v_C.
+
+    Turn-on: the blocking diode becomes forward biased when v_in rises above v_C.
+    Turn-off: the diode current (v_in - v_C) / Rs falls to zero when v_in drops
+    below v_C. Both are the root of v_in(t) - v_C(t), which the event location
+    must hit to root-finder precision although the solver steps are 1 ms.
+    """
+    engine, result = _run(_halfwave_rc_models(), t_end=0.1)
+    assert result["event_names"] == ["D1"]
+    t_events = result["t_events"]
+    # Turn-on at t = 0, where v_in rises from zero, then two commutations per
+    # period. In floating point cos(-pi/2) is 6e-17 V, so the first update already
+    # finds the diode forward biased and turns it on; with a source that is exactly
+    # zero at t = 0 the turn-on would be a located event there instead.
+    assert len(t_events[t_events > 0.0]) == 2 * 4 + 1
+    assert result["y"][-1][np.flatnonzero(result["t"] > 0.0)[0]] > 0.0  # conducting from t = 0
+    assert np.all(np.diff(t_events) > 0)
+    assert all(idx.tolist() == [0] for idx in result["event_idx"])
+
+    v_c = _state_at_events(result, state_row=-1)  # electrical state is last
+    v_in = np.sin(2 * pi * _F_GRID * t_events)
+    assert np.max(np.abs(v_in - v_c)) < 1e-12
+
+    assert np.all(np.diff(result["t"]) >= 0.0)
+    assert result["y"][-1].min() >= -engine.settings.effective_event_tol
+
+
+def test_halfwave_rectifier_without_events_lags_by_a_step():
+    """Without event detection the diode flips at step ends, i.e. away from v_in = v_C."""
+    engine, result = _run(_halfwave_rc_models(), t_end=0.1, event_detection=False)
+    assert len(result["t_events"]) == 0
+    t = result["t"]
+    duplicates = t[1:][np.diff(t) == 0.0]  # topology changes still record two rows
+    assert duplicates.size >= 8
+    v_in = np.sin(2 * pi * _F_GRID * duplicates)
+    v_c = np.array([result["y"][-1][np.flatnonzero(t == te)[0]] for te in duplicates])
+    # Flips happen up to one step late, so the residual is of order dv/dt * max_step
+    assert np.max(np.abs(v_in - v_c)) > 1e-4
+
+
+def test_bridge_rectifier_commutes_in_pairs_at_exact_instants():
+    """Diode pairs of the damped bridge commute simultaneously where |v_in| = v_C.
+
+    The LCP models every diode with a 1e5 Ohm shunt. While one pair blocks with
+    the full reverse voltage, its shunts leak about v_C / 1e5 A through the 1 Ohm
+    series resistor, which shifts the other pair's threshold by that many volts
+    (about 1e-5 V here). The located instants are exact for that regularised
+    model, hence the 1e-4 V tolerance on the ideal-diode condition; the half-wave
+    test, which has no such leakage path, shows the root-finder precision.
+    """
+    engine, result = _run(_bridge_rc_models(), t_end=0.1)
+    names = result["event_names"]
+    assert sorted(names) == ["D1", "D2", "D3", "D4"]
+    t_events = result["t_events"]
+    assert len(t_events) >= 8
+    assert np.all(np.diff(t_events) > 0)
+
+    pairs = {frozenset({"D1", "D4"}), frozenset({"D2", "D3"})}
+    for idx in result["event_idx"]:
+        assert frozenset(names[i] for i in idx) in pairs
+
+    v_c = _state_at_events(result, state_row=-1)
+    v_in = np.abs(np.sin(2 * pi * _F_GRID * t_events))
+    assert np.max(np.abs(v_in - v_c)) < 1e-4
+    assert result["y"][-1].min() >= -engine.settings.effective_event_tol
+
+
+def test_bridge_rectifier_events_beat_plain_stepping():
+    """The event-located coarse run matches a fine run; the plain coarse run does not."""
+    _, fine = _run(_bridge_rc_models(), t_end=0.06, max_step=1e-5)
+    _, coarse_events = _run(_bridge_rc_models(), t_end=0.06, max_step=1e-3)
+    _, coarse_plain = _run(_bridge_rc_models(), t_end=0.06, max_step=1e-3, event_detection=False)
+
+    def _rmse(res):
+        grid = fine["t"]
+        order = np.argsort(res["t"], kind="stable")
+        interp = np.interp(grid, res["t"][order], res["y"][-1][order])
+        return float(np.sqrt(np.mean((interp - fine["y"][-1]) ** 2)))
+
+    rmse_events = _rmse(coarse_events)
+    rmse_plain = _rmse(coarse_plain)
+    # Measured: about 5e-3 V with events against 2.4e-2 V without (a factor 4.9)
+    assert rmse_events < 0.5 * rmse_plain
+
+
+def test_system_ode_event_values_match_electrical_slack():
+    """SystemODE splits the state/input like update() and forwards the diode slack."""
+    engine, result = _run(_halfwave_rc_models(), t_end=0.01)
+    system_ode = engine.system_ode
+    assert system_ode.event_names == ["D1"]
+    t = 0.004
+    x = result["y"][:, np.searchsorted(result["t"], t)]
+    u = system_ode.evaluate_sources(t)
+    g = system_ode.event_values(t, x, u)
+    x_elec, u_elec, _, _ = system_ode._child_io(t, x, u)
+    elec = [ode for ode in system_ode.odes if isinstance(ode, ElectricalODE)][0]
+    assert g.shape == (1,)
+    assert g[0] == pytest.approx(elec.diode_event_values(x_elec, u_elec)[0])
+
+
+def test_time_based_switch_records_both_limits():
+    """A time-based switch is not an event function but still restarts the solver with two rows."""
+    with open("test_data/engine_switch_meters.json", "r") as f:
+        graph, control_graph = ParserJson().parse(json.load(f))
+    engine = Engine(ElectricalModel("sw", graph), ControlModel("sw_ctrl", control_graph))
+    engine.initialize()
+    result = engine.run_simulation(t_span=(0, 1.5))
+    assert result["success"] is True
+    assert result["switchmap_size"] == 2
+    assert len(result["t_events"]) == 0
+    t = result["t"]
+    assert np.count_nonzero(np.diff(t) == 0.0) == 1

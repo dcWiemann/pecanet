@@ -1,0 +1,536 @@
+{
+  "nodes": [
+    {
+      "id": "V2",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 540,
+        "y": 390
+      },
+      "data": {
+        "svgPath": "/svg/voltage-source.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "top",
+            "x": 40,
+            "y": 4,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "bottom",
+            "x": 40,
+            "y": 76,
+            "type": "target"
+          }
+        ],
+        "label": "Voltage Source",
+        "componentType": "voltage-source",
+        "value": 10
+      },
+      "increment": 2,
+      "abbreviation": "V"
+    },
+    {
+      "id": "L2",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 680,
+        "y": 300
+      },
+      "data": {
+        "svgPath": "/svg/inductor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "left",
+            "x": 0,
+            "y": 40,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "right",
+            "x": 80,
+            "y": 40
+          }
+        ],
+        "label": "Inductor",
+        "componentType": "inductor",
+        "value": 0.001
+      },
+      "increment": 2,
+      "abbreviation": "L"
+    },
+    {
+      "id": "L3",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 910,
+        "y": 300
+      },
+      "data": {
+        "svgPath": "/svg/inductor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "left",
+            "x": 0,
+            "y": 40,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "right",
+            "x": 80,
+            "y": 40
+          }
+        ],
+        "label": "Inductor",
+        "componentType": "inductor",
+        "value": 0.002
+      },
+      "increment": 3,
+      "abbreviation": "L"
+    },
+    {
+      "id": "V3",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 800,
+        "y": 160
+      },
+      "data": {
+        "svgPath": "/svg/voltage-source.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "top",
+            "x": 40,
+            "y": 4,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "bottom",
+            "x": 40,
+            "y": 76,
+            "type": "target"
+          }
+        ],
+        "label": "Voltage Source",
+        "componentType": "voltage-source",
+        "value": 5
+      },
+      "increment": 3,
+      "abbreviation": "V"
+    },
+    {
+      "id": "R3",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 940,
+        "y": 90
+      },
+      "data": {
+        "svgPath": "/svg/resistor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "left",
+            "x": 0,
+            "y": 40,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "right",
+            "x": 80,
+            "y": 40,
+            "type": "target"
+          }
+        ],
+        "label": "Resistor",
+        "componentType": "resistor",
+        "value": 1
+      },
+      "increment": 3,
+      "abbreviation": "R"
+    },
+    {
+      "id": "C2",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 1120,
+        "y": 180
+      },
+      "data": {
+        "svgPath": "/svg/capacitor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "top",
+            "x": 40,
+            "y": 0,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "bottom",
+            "x": 40,
+            "y": 80,
+            "type": "target"
+          }
+        ],
+        "label": "Capacitor",
+        "componentType": "capacitor",
+        "value": 0.001
+      },
+      "increment": 2,
+      "abbreviation": "C"
+    },
+    {
+      "id": "C3",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 1120,
+        "y": 420
+      },
+      "data": {
+        "svgPath": "/svg/capacitor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "top",
+            "x": 40,
+            "y": 0,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "bottom",
+            "x": 40,
+            "y": 80,
+            "type": "target"
+          }
+        ],
+        "label": "Capacitor",
+        "componentType": "capacitor",
+        "value": 0.002
+      },
+      "increment": 3,
+      "abbreviation": "C"
+    },
+    {
+      "id": "R4",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 700,
+        "y": 490
+      },
+      "data": {
+        "svgPath": "/svg/resistor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "left",
+            "x": 0,
+            "y": 40,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "right",
+            "x": 80,
+            "y": 40,
+            "type": "target"
+          }
+        ],
+        "label": "Resistor",
+        "componentType": "resistor",
+        "value": 2
+      },
+      "increment": 4,
+      "abbreviation": "R"
+    },
+    {
+      "id": "R5",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 1030,
+        "y": 490
+      },
+      "data": {
+        "svgPath": "/svg/resistor.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "left",
+            "x": 0,
+            "y": 40,
+            "type": "source"
+          },
+          {
+            "id": "1",
+            "position": "right",
+            "x": 80,
+            "y": 40,
+            "type": "target"
+          }
+        ],
+        "label": "Resistor",
+        "componentType": "resistor",
+        "value": 3
+      },
+      "increment": 5,
+      "abbreviation": "R"
+    },
+    {
+      "id": "GND2",
+      "type": "electrical-component",
+      "initialized": false,
+      "position": {
+        "x": 850,
+        "y": 600
+      },
+      "data": {
+        "label": "Ground",
+        "svgPath": "/svg/ground.svg",
+        "terminals": [
+          {
+            "id": "0",
+            "position": "top",
+            "x": 40,
+            "y": 14,
+            "type": "target"
+          }
+        ],
+        "componentType": "ground",
+        "value": 0,
+        "rotation": 0
+      },
+      "increment": 3,
+      "abbreviation": "GND"
+    }
+  ],
+  "edges": [
+    {
+      "id": "vueflow__edge-L30-L21",
+      "type": "step",
+      "source": "L3",
+      "target": "L2",
+      "sourceHandle": "0",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 906,
+      "sourceY": 340,
+      "targetX": 764,
+      "targetY": 340
+    },
+    {
+      "id": "vueflow__edge-L20-V20",
+      "type": "step",
+      "source": "L2",
+      "target": "V2",
+      "sourceHandle": "0",
+      "targetHandle": "0",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 676,
+      "sourceY": 340,
+      "targetX": 580,
+      "targetY": 390
+    },
+    {
+      "id": "vueflow__edge-L30-V31",
+      "type": "step",
+      "source": "L3",
+      "target": "V3",
+      "sourceHandle": "0",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 906,
+      "sourceY": 340,
+      "targetX": 840,
+      "targetY": 240
+    },
+    {
+      "id": "vueflow__edge-R30-V30",
+      "type": "step",
+      "source": "R3",
+      "target": "V3",
+      "sourceHandle": "0",
+      "targetHandle": "0",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 936,
+      "sourceY": 130,
+      "targetX": 840,
+      "targetY": 160
+    },
+    {
+      "id": "vueflow__edge-C20-R31",
+      "type": "step",
+      "source": "C2",
+      "target": "R3",
+      "sourceHandle": "0",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 1160,
+      "sourceY": 176,
+      "targetX": 1024,
+      "targetY": 130
+    },
+    {
+      "id": "vueflow__edge-L31-C21",
+      "type": "step",
+      "source": "L3",
+      "target": "C2",
+      "sourceHandle": "1",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 994,
+      "sourceY": 340,
+      "targetX": 1160,
+      "targetY": 264
+    },
+    {
+      "id": "vueflow__edge-R40-V21",
+      "type": "step",
+      "source": "R4",
+      "target": "V2",
+      "sourceHandle": "0",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 696,
+      "sourceY": 530,
+      "targetX": 580,
+      "targetY": 470
+    },
+    {
+      "id": "vueflow__edge-C31-R51",
+      "type": "step",
+      "source": "C3",
+      "target": "R5",
+      "sourceHandle": "1",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 1160,
+      "sourceY": 504,
+      "targetX": 1114,
+      "targetY": 530
+    },
+    {
+      "id": "vueflow__edge-R50-R41",
+      "type": "step",
+      "source": "R5",
+      "target": "R4",
+      "sourceHandle": "0",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 1026,
+      "sourceY": 530,
+      "targetX": 784,
+      "targetY": 530
+    },
+    {
+      "id": "vueflow__edge-C30-C21",
+      "type": "step",
+      "source": "C3",
+      "target": "C2",
+      "sourceHandle": "0",
+      "targetHandle": "1",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 1160,
+      "sourceY": 416,
+      "targetX": 1160,
+      "targetY": 264
+    },
+    {
+      "id": "vueflow__edge-R41-GND20",
+      "type": "step",
+      "source": "R4",
+      "target": "GND2",
+      "sourceHandle": "1",
+      "targetHandle": "0",
+      "data": {},
+      "label": "",
+      "style": {
+        "stroke": "currentColor",
+        "strokeWidth": 2
+      },
+      "sourceX": 784,
+      "sourceY": 530,
+      "targetX": 890,
+      "targetY": 610
+    }
+  ],
+  "position": [
+    121.67847751249337,
+    54.411846916290244
+  ],
+  "zoom": 0.8356452381145009,
+  "viewport": {
+    "x": 121.67847751249337,
+    "y": 54.411846916290244,
+    "zoom": 0.8356452381145009
+  }
+}
