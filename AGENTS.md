@@ -41,10 +41,10 @@
   Every dependency needs a version requirement (GitHub's dependency graph skips the ones without); the
   minimums of numpy, pandas, sympy, scipy, networkx and matplotlib are the oldest releases the test suite
   passes with on Python 3.13 (rationale in the comment in `pyproject.toml`).
-- Cloud sessions (claude.ai/code, `CLAUDE_CODE_REMOTE=true`): there is no venv. They run in the personal
-  cloud environment `pecanet` (renamed from `AMPS`), whose setup script installs the package in editable
-  mode with its `test` and `powsybl` extras (`python3 -m pip install -e ./pecanet[test]`, from the
-  directory holding the checkout) into the system `python3`, so use `python3` directly.
+- Cloud sessions (claude.ai/code, `CLAUDE_CODE_REMOTE=true`) run in the personal cloud environment
+  `pecanet`, whose setup script installs the package with its `test` and `powsybl` extras
+  (`python3 -m pip install -e ./pecanet[test]`, from the directory holding the checkout) into the system
+  `python3`, so use `python3` directly.
 
 ## Packaging and release
 - The package is published on PyPI as `pecanet` (same name as the import). `pyproject.toml` holds all
