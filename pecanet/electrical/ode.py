@@ -1968,10 +1968,12 @@ class ElectricalODE(ODE):
     def _add_shunt_resistors_to_diodes(self, R_shunt: float) -> ElectricalModel:
         """Copy of the model with a shunt resistor in parallel to every diode, for the diode LCP.
 
-        The diodes of the copy are set blocking in every phase: in the LCP their
-        currents are known variables (free components of the tableau), so they
-        must not count as short circuits in the copy's topology analysis
-        (dependent states, islands); the shunt resistors carry the connectivity.
+        The conduction modes of the diodes are not determined yet here: the LCP
+        solves ``-v_D = M i_D + q`` for them. In the copy's tableau the diodes are
+        therefore free components whose currents are the LCP unknowns, neither
+        blocking nor conducting. Their control value is set to False only so that
+        the copy's topology analysis (dependent states, islands) does not count
+        them as short circuits; the shunt resistors carry the connectivity.
 
         Args:
             R_shunt: Resistance value of the shunt resistors in ohms
