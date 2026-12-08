@@ -46,6 +46,10 @@
   (`python3 -m pip install -e ./pecanet[test]`, from the directory holding the checkout) into the system
   `python3`, so use `python3` directly.
 
+## Git
+- Pushing to any branch other than `main` on `origin` is routine and allowed, including creating new remote branches.
+- Never push to `main` and never force-push; changes reach `main` only via pull request.
+
 ## Packaging and release
 - The package is published on PyPI as `pecanet` (same name as the import). `pyproject.toml` holds all
   packaging metadata; there is no `setup.py` / `setup.cfg`.
