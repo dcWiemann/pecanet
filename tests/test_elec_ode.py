@@ -725,33 +725,44 @@ def test_diode_in_series_with_inductor_decided_by_its_forward_voltage(u, conduct
     np.testing.assert_allclose(B, expected_B, atol=1e-9)
 
 
-@pytest.mark.parametrize("u, conducting", [(3.0, [True]), (-3.0, [False]), (0.0, [False])])
-def test_diode_lcp_decides_inductor_tie_at_first_order(u, conducting):
-    """The LCP itself decides V1 -> D1 -> L1 -> R1 at i_L = 0, where its zero-order slack is a tie.
+@pytest.mark.parametrize(
+    "u, conducting",
+    [(3.0, [True]), (-3.0, [False]), (0.0, [False]), (1e-9, [True]), (-1e-9, [False])],
+)
+def test_diode_lcp_decides_inductor_tie_against_the_original_model(u, conducting):
+    """V1 -> D1 -> L1 -> R1 at i_L = 0 is a tie in the LCP, which the original model decides.
 
-    The zero-order LCP is ``w = R_s i_D - R_s i_L`` with ``i_L = 0``: current and
-    reverse voltage are both zero for any source voltage. Its first-order LCP is
-    ``w' = R_s i_D' - R_s V1 / L``: forward-biased (V1 > 0) the current rises, the
-    diode conducts; reverse-biased it blocks; at V1 = 0 it is a tie at first order
-    too and keeps its mode (blocking).
+    The LCP is ``w = R_s i_D - R_s i_L`` with ``i_L = 0``: current and reverse
+    voltage are both zero for any source voltage, so it satisfies either mode. In
+    the original model blocking cuts L1 off, so ``der(i_L) = 0``, ``v_L = 0`` and
+    ``v_D = V1``: forward-biased (V1 > 0) that contradicts ``v_D <= 0`` and the
+    diode conducts; reverse-biased blocking fits and is kept; at V1 = 0 both fit
+    and the committed mode (blocking) is kept. The decision is that sign test and
+    nothing else, so a source of 1e-9 V decides it just as one of 3 V does.
     """
-    ode = ElectricalODE(_diode_inductor_model("first_order"))
+    ode = ElectricalODE(_diode_inductor_model("tie_original"))
     ode.initialize()
 
     modes = ode.detect_diode_states(np.zeros(1), np.array([u]))
     assert [m.tolist() for m in modes] == [conducting]
 
 
-def test_cut_off_diode_turns_on_when_the_source_turns_forward():
-    """A diode that cuts off an inductor keeps blocking under reverse bias and turns on under forward bias.
+def test_cut_off_diode_is_a_tie_decided_against_the_original_model():
+    """A diode that cuts off an inductor has a constant slack; the original model decides its mode.
 
-    Blocking at i_L = 0 the diode carries no current and L1 is a dependent state,
-    so only the source decides: update() keeps the diode blocking while V1
-    reverse-biases it and turns it on as soon as V1 turns forward, for a residue
-    of the frozen inductor current as well (the integrator keeps that current at
-    its value from the turn-off event). The assertions are the committed modes.
+    Blocking at i_L = 0, the shunt slack ``-R_s i_L`` is identically zero whatever
+    the source does: the shunt resistor carries the inductor current, so the source
+    voltage never reaches the diode in the LCP's own model. The entry is therefore
+    a tie at every point of the blocking interval, and ``update()`` re-decides it
+    against the original model, where blocking cuts the inductor off, so
+    ``der(i_L) = 0``, ``v_L = 0`` and ``v_D = V1``: consistent while V1
+    reverse-biases the diode, contradictory as soon as V1 turns positive, which
+    turns the diode on. A residue of the frozen inductor current does not change
+    the decision, because the states are compared with the resolution they are
+    integrated to (``continuity_atol``).
     """
-    ode = ElectricalODE(_diode_inductor_model("first_order_event"))
+    ode = ElectricalODE(_diode_inductor_model("cut_off_tie"))
+    ode.continuity_atol = 1e-6
     ode.initialize()
     diode = ode.electrical_model.components.diodes[0]
     ode.update(0.0, np.zeros(1), np.array([-3.0]))
@@ -759,7 +770,11 @@ def test_cut_off_diode_turns_on_when_the_source_turns_forward():
     assert ode.dependent_states == ["L1"]
 
     for residue in (-1e-15, 0.0, 1e-15):
-        assert ode.update(1e-3, np.array([residue]), np.array([-3.0])) is False
+        x = np.array([residue])
+        # The shunt slack carries no source term at all, in either polarity.
+        assert ode.diode_event_values(x, np.array([-3.0]))[0] == 0.0
+        assert ode.diode_event_values(x, np.array([3.0]))[0] == 0.0
+        assert ode.update(1e-3, x, np.array([-3.0])) is False
         assert diode.get_control_value().tolist() == [False]
 
     assert ode.update(2e-3, np.array([1e-15]), np.array([3.0])) is True
@@ -798,9 +813,10 @@ def test_diode_in_series_with_inductor_conducts_from_rest_with_dc_source():
 def test_halfwave_rl_rectifier_conducts_every_positive_half_cycle(i_init):
     """sin(2 pi 50 t) -> D1 -> L1 -> R1: the diode turns on again in every period.
 
-    After a turn-off the inductor is cut off and held at zero current; the event
-    function of the diode is then its first-order slack, which turns negative with
-    the source voltage, and the LCP turns the diode on. Peak current:
+    After a turn-off the inductor is cut off and held at zero current, which makes
+    the diode's shunt slack identically zero: a tie at every step, re-decided
+    against the original model, where blocking holds ``v_D = V1`` and becomes
+    inconsistent as soon as the source turns positive. Peak current:
     1 V / |R + j w L|.
     """
     engine = Engine(_diode_inductor_model("hw_rl", ac=True, i_init=i_init), _sine_port_control("V1_port"))

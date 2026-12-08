@@ -354,15 +354,19 @@ def test_rounding_tie_keeps_the_current_mode():
     assert {diode.name for diode in model.components.diodes if diode.get_control_value()} == {"D1", "D4"}
 
 
-def test_lcp_runs_only_on_first_update_switch_toggle_and_inconsistent_modes(monkeypatch):
+def test_lcp_solves_only_when_the_committed_modes_no_longer_fit(monkeypatch):
     """Ordinary update() calls keep the diode modes without solving the LCP.
 
-    Circuit: V1 -> S1 -> R1 -> D1 -> ground. The LCP has to run on the first
-    update, when the switch toggles, and when a slack reports an inconsistent
-    mode (here: the source reverses while the diode conducts); every other call
-    is answered by the memoized slack check.
+    Circuit: V1 -> S1 -> R1 -> D1 -> ground. Every call tests the committed modes
+    against the original model, a few matrix-vector products on cached maps: here
+    on every call, because the open switch cuts the diode's branch off, so its
+    shunt slack is identically zero and the entry is a tie throughout. The LCP
+    itself is only solved when the committed modes no longer fit the original
+    model: when the switch closes and when the source reverses while the diode
+    conducts.
     """
     from pecanet.electrical import PowerSwitch
+    from pecanet.electrical import ode as ode_module
 
     model = ElectricalModel("vsrd")
     model.add_node(0, is_ground=True)
@@ -374,59 +378,61 @@ def test_lcp_runs_only_on_first_update_switch_toggle_and_inconsistent_modes(monk
     ode = ElectricalODE(model)
     ode.initialize(initial_input_values=np.array([5.0]))
 
-    calls = []
-    original = ElectricalODE.detect_diode_states
+    solves = []
+    original = ode_module.LCP.solve
 
     def counting(self, *args, **kwargs):
-        calls.append(args)
+        solves.append(args)
         return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(ElectricalODE, "detect_diode_states", counting)
+    monkeypatch.setattr(ode_module.LCP, "solve", counting)
     x = np.zeros(0)
     u = np.array([5.0])
     diode = model.components.diodes[0]
 
-    assert ode.update(0.0, x, u, sw=[0]) is True          # first update: LCP
-    assert len(calls) == 1
+    assert ode.update(0.0, x, u, sw=[0]) is True          # first update: the modes already fit
+    assert len(solves) == 0
     assert ode.update(0.1, x, u, sw=[0]) is False         # ordinary step: no LCP
     assert ode.update(0.2, x, u, sw=[0]) is False
-    assert len(calls) == 1
+    assert len(solves) == 0
     assert ode.update(1.0, x, u, sw=[1]) is True          # switch toggled: LCP, diode turns on
-    assert len(calls) == 2
+    assert len(solves) == 1
     assert diode.get_control_value().tolist() == [True]
     assert ode.update(1.1, x, u, sw=[1]) is False         # ordinary step: no LCP
-    assert len(calls) == 2
+    assert len(solves) == 1
     assert ode.update(1.2, x, np.array([-5.0]), sw=[1]) is True   # slack < 0: LCP, diode turns off
-    assert len(calls) == 3
+    assert len(solves) == 2
     assert diode.get_control_value().tolist() == [False]
 
 
-def test_lcp_count_in_a_run_equals_start_plus_events(monkeypatch):
-    """Over a whole run the LCP is solved at the start and once per located event (probe).
+def test_lcp_count_in_a_run_equals_the_located_events(monkeypatch):
+    """Over a whole run the LCP is solved once per located event, and not at the start.
 
-    The start costs two solves: the SystemODE initializes its own ElectricalODE
-    lazily inside solve_ode (initial modes from the model's initial inputs) and
-    the first update() decides the modes at the actual (t0, x0, u0).
+    At the start the modes the SystemODE initialized its ElectricalODE with
+    already fit the original model at ``(t0, x0, u0)``, so they are kept without
+    solving the LCP; every located event is a mode that no longer fits.
     """
+    from pecanet.electrical import ode as ode_module
+
     em, cm = _halfwave_rc_models()
     engine = Engine(em, cm)
     engine.initialize()
     engine.settings.max_step_size = 1e-3
 
-    calls = []
-    original = ElectricalODE.detect_diode_states
+    solves = []
+    original = ode_module.LCP.solve
 
     def counting(self, *args, **kwargs):
-        calls.append(args)
+        solves.append(args)
         return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(ElectricalODE, "detect_diode_states", counting)
+    monkeypatch.setattr(ode_module.LCP, "solve", counting)
     result = engine.run_simulation(t_span=(0.0, 0.1))
     assert result["success"] is True
     # Nine commutations after t = 0 (see test_halfwave_rectifier_commutations_are_exact)
     assert len(result["t_events"][result["t_events"] > 0.0]) == 9
     assert len(result["t"]) > 100
-    assert len(calls) == 2 + len(result["t_events"])
+    assert len(solves) == len(result["t_events"])
 
 
 def test_circuit_without_diodes_has_no_events():

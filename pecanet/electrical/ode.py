@@ -32,6 +32,66 @@ from pecanet.electrical.lcp import LCP, mode_rounding_band, rounding_bound
 from pecanet.base.ode import ODE
 from pecanet.base.var_list import ODEVarList
 
+# Tie entries whose mode combinations are searched exhaustively against the
+# original model (:meth:`ElectricalODE._feasible_tie_modes`). Each combination
+# costs one tableau solve, cached per topology, so the search is bounded: a
+# three-phase bridge has six diode entries and ties all of them at rest, which
+# 2**6 combinations still cover. Beyond that only the committed modes, the LCP
+# candidate and the uniform alternatives are tried.
+MAX_EXHAUSTIVE_TIE_ENTRIES = 6
+
+
+class _ModeFeasibility(NamedTuple):
+    """Affine tests of one diode mode combination against the original model.
+
+    The LCP is formulated on the shunt model, which gives every diode a defined
+    voltage but cannot decide a tie: a diode that carries an inductor's only
+    current path sees ``w = R_shunt (i_D - i_L) = 0`` for every source value,
+    because its shunt resistor carries the inductor current. The original model
+    does decide it, because the combination's own topology adds the equations the
+    combination implies (the cut-off inductor's ``i_L = 0``, hence
+    ``der(i_L) = 0`` and ``v_L = 0``, which puts the whole source voltage across
+    the diode). Its tableau is solved once per combination and cached, so testing
+    a combination at a point is a few matrix-vector products
+    (:meth:`ElectricalODE._mode_feasible`).
+
+    All maps take ``[x_I; u_c]``: the independent states of the combination and
+    the circuit inputs (the inputs without the gate inputs).
+
+    Attributes:
+        solvable: False when the combination cannot be committed at all: its
+            topology fails the sanity checks, or its equations do not determine
+            what the ODE needs (the state derivatives, the outputs and the
+            dependent states), as for two antiparallel diodes conducting, whose
+            current split is open. The other fields are then empty and the
+            combination is never feasible.
+        independent: Boolean mask over the state entries, True for the states the
+            combination leaves independent.
+        implied: Equations ``K [x_I; u_c] = 0`` the topology imposes on the known
+            values, e.g. ``I1 = 0`` for a current source that blocking diodes cut
+            off (``TableauSolution.implied``).
+        dependent_rows: Value of each dependent state entry, one row per entry.
+        dependent_idx: Indices of those entries in the state vector.
+        current_rows: Diode current ``i_D`` of every diode entry, one row each.
+        voltage_rows: Diode voltage ``v_D`` of every diode entry, one row each.
+        current_undetermined: Per diode entry, True where the equations leave
+            ``i_D`` open, e.g. the current split of two conducting diodes in
+            parallel.
+        voltage_undetermined: Per diode entry, True where they leave ``v_D`` open,
+            e.g. the voltage split of two blocking diodes in series.
+    """
+
+    solvable: bool
+    independent: np.ndarray
+    implied: np.ndarray
+    dependent_rows: np.ndarray
+    dependent_idx: np.ndarray
+    current_rows: np.ndarray
+    voltage_rows: np.ndarray
+    current_undetermined: np.ndarray
+    voltage_undetermined: np.ndarray
+
+
 class _Topology(NamedTuple):
     """Equations of one topology (switch positions and diode modes), cached in ``ElectricalODE.switchmap``.
 
@@ -46,22 +106,12 @@ class _Topology(NamedTuple):
             inductor cut sets and capacitor loops: unit rows for the independent
             states, the dependency on the independent ones for the dependent
             states; ``None`` without dependent states.
-        frozen: Boolean mask over the state entries the topology holds constant:
-            the dependent states held at zero (an inductor without current path,
-            a short-circuited capacitor).
-        degenerate: Per diode entry (diode and phase), True for a blocking entry
-            whose LCP slack only depends on frozen states, e.g. a diode in series
-            with an inductor at zero current: that slack cannot change, so the
-            first-order slack is its event function
-            (:meth:`ElectricalODE._degenerate_entries`).
     """
 
     key: int
     state_space: Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
     dependent: np.ndarray
     projection: Optional[np.ndarray]
-    frozen: np.ndarray
-    degenerate: np.ndarray
 
 
 class _DiodeLCP(NamedTuple):
@@ -135,7 +185,7 @@ class ElectricalODE(ODE):
 
     Attributes:
         switchmap: Equations per topology (``_Topology``: state-space matrices,
-            dependent states, degenerate diode entries).
+            dependent states).
         lcp_switchmap: Diode LCP per switch topology (``_DiodeLCP``, see
             :meth:`compute_diode_lcp_matrices`).
         state_space: ``(A, B, C, D)`` of the topology set by the last
@@ -143,11 +193,15 @@ class ElectricalODE(ODE):
         dependent_states: Names of the dependent states of that topology (the
             component name, with the phase name in a multi-phase model, e.g.
             ``L2`` or ``L2[a]``).
-        continuity_atol: Absolute tolerance (A or V) of the state continuity check
-            at a switching (:meth:`_check_state_continuity`). The check always
-            reads this attribute. Its default ``0.0`` accepts no jump at all;
-            ``Engine.solve_ode`` overwrites it with the engine's ``abs_tol`` (the
-            resolution of the states) before every run, so in an engine
+        continuity_atol: Absolute tolerance (A or V) of the states: the resolution
+            they are integrated to. The state continuity check at a switching
+            (:meth:`_check_state_continuity`) and the diode mode decision
+            (:meth:`_mode_feasible`, whose dependent-state and sign tests allow at
+            least this much, since a diode current and a dependent state are
+            states) always read this attribute. Its default ``0.0`` accepts no
+            deviation at all, so a frozen state the integrator left a residue away
+            from zero then reads as a real current; ``Engine.solve_ode`` overwrites
+            it with the engine's ``abs_tol`` before every run, so in an engine
             simulation the engine's ``abs_tol`` applies. Set it yourself when
             calling :meth:`update` without the engine.
     """
@@ -178,12 +232,12 @@ class ElectricalODE(ODE):
         # bytes of the conducting mask): conducting and blocking indices plus the
         # row/column gathers of M[C,C] and M[B,C]. Filled on first use.
         self._slack_index_cache: Dict[bytes, Tuple[np.ndarray, np.ndarray, Tuple, Tuple]] = {}
-        # Slack maps W (and their term magnitudes) per switch topology, conduction
-        # mode and rows (:meth:`_schur_rows`). Filled on first use.
-        self._schur_cache: Dict[Tuple[int, bytes, bytes], Tuple[np.ndarray, np.ndarray]] = {}
-        # Sanity-check results of topologies that were not compiled, per topology key
-        # (:meth:`_passes_sanity_checks`).
-        self._sanity_cache: Dict[int, bool] = {}
+        # Slack maps of a conduction mode per switch topology and mode
+        # (:meth:`_mode_map`). Filled on first use.
+        self._mode_map_cache: Dict[Tuple[int, bytes], Tuple[np.ndarray, np.ndarray]] = {}
+        # Feasibility tests of a diode mode combination against the original model,
+        # per topology key (:meth:`_mode_feasibility`). Filled on first use.
+        self._feasibility_cache: Dict[int, "_ModeFeasibility"] = {}
         # Diode and switch lists of the model, cached by initialize(): the model's
         # ``components`` property resolves pydantic private attributes on every
         # access, which is measurable on the per-step and per-event paths.
@@ -315,8 +369,8 @@ class ElectricalODE(ODE):
         self._lcp_memo = None
         self._slack_memo = None
         self._slack_index_cache = {}
-        self._schur_cache = {}
-        self._sanity_cache = {}
+        self._mode_map_cache = {}
+        self._feasibility_cache = {}
         self._last_switchmap_key = None
         self._topology = None
         self.shunt_model = None
@@ -677,7 +731,7 @@ class ElectricalODE(ODE):
         switch_mask = self._switch_mask()
         previous = self._topology if self._last_switchmap_key is not None else None
         if self._diode_components() and self._diode_modes_need_lcp(switch_mask, x, u):
-            self.update_diode_states(self._lcp_state(x), u)
+            self.update_diode_states(x, u)
 
         topology = self._topology_of_current_modes(self._mode_key(switch_mask=switch_mask))
         if previous is None or self._switch_mask_of(previous.key) != switch_mask:
@@ -758,13 +812,11 @@ class ElectricalODE(ODE):
         """
         dependencies = self._run_sanity_checks()
         tableau, solution, _, independent = self._solve_tableau(dependencies=dependencies)
-        projection = self._dependency_projection(dependencies)
-        frozen = np.zeros(independent.size, dtype=bool)
-        if projection is not None:
-            frozen = ~independent & ~np.any(projection != 0.0, axis=1)
-        degenerate = self._degenerate_entries(frozen)
         return _Topology(
-            key, self._state_space_of(tableau, solution, independent), ~independent, projection, frozen, degenerate
+            key,
+            self._state_space_of(tableau, solution, independent),
+            ~independent,
+            self._dependency_projection(dependencies),
         )
 
     def _dependency_projection(self, dependencies: StateDependencies) -> Optional[np.ndarray]:
@@ -805,237 +857,46 @@ class ElectricalODE(ODE):
         projection[np.ix_(dependent_idx, independent_idx)] = integers
         return projection
 
-    def _lcp_state(self, x: np.ndarray) -> np.ndarray:
-        """States as the diode LCP sees them during a run: consistent with the current topology.
-
-        A dependent state entered the topology at the value its cut sets or loops
-        give (to within the continuity tolerance, :meth:`_check_state_continuity`;
-        an event located to root-finder precision), and the integrator keeps it
-        consistent. The LCP takes these states as exactly those values
-        (``x = P x``): a cut-off inductor current of e.g. 1e-15 A would otherwise
-        be a reverse or forward voltage of ``R_shunt * 1e-15`` in the shunt model
-        and decide the diode by that residue instead of by the circuit.
-
-        This applies to the topology committed by the last :meth:`update` of a
-        run, in which the states evolved. Before the first update the states come
-        from outside (initial values, an operating point) and are taken as given.
-
-        Args:
-            x: State values in ODE state order.
-        """
-        x = np.asarray(x, dtype=float).reshape(-1)
-        topology = self._topology if self._last_switchmap_key is not None else None
-        if topology is None or topology.projection is None or x.size != topology.frozen.size:
-            return x
-        return topology.projection @ x
-
-    def _schur_rows(
-        self, switch_mask: int, conducting: np.ndarray, rows: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Slack map of non-conducting diode entries with the conducting ones fixed.
-
-        With the conducting set ``C`` fixed (``w_C = 0``) and the currents of the
-        entries ``rows`` (none of them in ``C``) at zero, their slack is
-        ``w_rows = W [x; u]`` with::
-
-            W = Q_rows - M_rows,C M_CC^-1 Q_C
-
-        Cached per switch topology, conduction mode and rows.
-
-        Args:
-            switch_mask: Switch topology (:meth:`_switch_mask`).
-            conducting: Conducting set ``C`` (boolean per diode entry).
-            rows: Entries outside ``C``.
-
-        Returns:
-            Tuple of ``W`` and the magnitudes of the terms each of its entries was
-            computed from (for the rounding allowance).
-        """
-        rows = np.asarray(rows, dtype=int)
-        key = (switch_mask, np.asarray(conducting, dtype=bool).tobytes(), rows.tobytes())
-        cached = self._schur_cache.get(key)
-        if cached is not None:
-            return cached
-        lcp = self._lcp_matrices(switch_mask)
-        idx_c = np.flatnonzero(conducting)
-        W = lcp.Q[rows].copy()
-        W_abs = lcp.Q_abs[rows].copy()
-        if idx_c.size and rows.size:
-            M_cc = lcp.M[np.ix_(idx_c, idx_c)]
-            try:
-                Z = np.linalg.solve(M_cc, lcp.Q[idx_c])
-            except np.linalg.LinAlgError:
-                Z = np.linalg.lstsq(M_cc, lcp.Q[idx_c], rcond=None)[0]
-            M_rc = lcp.M[np.ix_(rows, idx_c)]
-            W -= M_rc @ Z
-            W_abs += np.abs(M_rc) @ np.abs(Z)
-        self._schur_cache[key] = (W, W_abs)
-        return W, W_abs
-
-    def _slack_terms(self, switch_mask: int, conducting: np.ndarray, rows: np.ndarray) -> np.ndarray:
-        """Which states and inputs the slack of the non-conducting entries ``rows`` depends on.
-
-        Returns:
-            Boolean matrix, one row per entry and one column per state and
-            input: True where the slack map ``W`` (:meth:`_schur_rows`) has a
-            term beyond rounding.
-        """
-        W, W_abs = self._schur_rows(switch_mask, conducting, rows)
-        return np.abs(W) > rounding_bound(W_abs.max(axis=1, initial=0.0), W.shape[1])[:, None]
-
-    @staticmethod
-    def _first_order_rows(lcp: _DiodeLCP, terms: np.ndarray) -> np.ndarray:
-        """Which entries have a first-order slack, from their slack terms (:meth:`_slack_terms`).
-
-        The first-order slack (:meth:`_first_order_slack`) of an entry exists
-        when its slack map has no input terms (their derivatives are not known)
-        and depends only on states whose derivative the shunt model determines.
-
-        Returns:
-            Boolean array, one entry per row of ``terms``.
-        """
-        on_inputs = terms[:, lcp.n_states:].any(axis=1)
-        on_unknown_derivatives = (terms[:, :lcp.n_states] & ~lcp.dx_known).any(axis=1)
-        return ~on_inputs & ~on_unknown_derivatives
-
-    def _first_order_slack(
-        self,
-        switch_mask: int,
-        conducting: np.ndarray,
-        rows: np.ndarray,
-        x: np.ndarray,
-        u: np.ndarray,
-        currents: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray, int]:
-        """Rate of change of the slack of non-conducting entries while their currents stay zero.
-
-        Differentiating ``w_rows = W [x; u]`` (:meth:`_schur_rows`) gives
-        ``W_x der(x)`` for rows without input terms (:meth:`_first_order_rows`),
-        with the state derivatives of the shunt model ``der(x) = E z + F [x; u]``
-        at the diode currents ``z`` (:class:`_DiodeLCP`): the rate at which the
-        reverse voltage changes, negative when the circuit drives current forward
-        through the diode entry.
-
-        Args:
-            switch_mask: Switch topology (:meth:`_switch_mask`).
-            conducting: Conducting set ``C``.
-            rows: Entries outside ``C`` with a first-order slack.
-            x: States as the LCP sees them (:meth:`_lcp_state`).
-            u: Inputs.
-            currents: Diode currents ``z`` of all entries (zero outside ``C``).
-
-        Returns:
-            Tuple of the first-order slack (V/s), the magnitudes of the terms each
-            entry was computed from, and their number (for the rounding allowance,
-            :func:`~pecanet.electrical.lcp.rounding_bound`).
-        """
-        lcp = self._lcp_matrices(switch_mask)
-        W, W_abs = self._schur_rows(switch_mask, conducting, rows)
-        n_x = lcp.n_states
-        args = self._lcp_arg_values(n_x, lcp.n_inputs, x, u)
-        dx = lcp.E @ currents + lcp.F @ args
-        dx_scale = np.abs(lcp.E) @ np.abs(currents) + np.abs(lcp.F) @ np.abs(args)
-        return W[:, :n_x] @ dx, W_abs[:, :n_x] @ dx_scale, args.size + currents.size + 1
-
-    def _degenerate_entries(self, frozen: np.ndarray) -> np.ndarray:
-        """Blocking diode entries of the current modes whose LCP slack cannot change.
-
-        The slack of a blocking entry is its reverse voltage in the LCP shunt
-        model, ``w_B = W_B [x; u]`` (:meth:`_schur_rows`, the conducting entries
-        fixed). If that row depends only on states the topology holds constant
-        (``frozen``), the slack is constant: e.g. a diode in series with an
-        inductor that it cuts off sees ``w = -R_shunt i_L = 0`` whatever the
-        source voltage, because its shunt resistor carries the inductor current.
-        Its event function is then the first-order slack
-        (:meth:`_first_order_slack`), which the LCP decision uses at the same tie
-        (:meth:`_first_order_modes`).
-
-        Args:
-            frozen: Boolean mask over the state entries the topology holds constant.
-
-        Returns:
-            Boolean array, one entry per diode entry.
-        """
-        conducting = self._diode_modes()
-        degenerate = np.zeros(conducting.size, dtype=bool)
-        idx_b = np.flatnonzero(~conducting)
-        if not idx_b.size or not frozen.any():
-            return degenerate
-        switch_mask = self._switch_mask()
-        lcp = self._lcp_matrices(switch_mask)
-        terms = self._slack_terms(switch_mask, conducting, idx_b)
-        on_states = terms[:, :lcp.n_states]
-        degenerate[idx_b] = (
-            (on_states & frozen).any(axis=1)
-            & ~(on_states & ~frozen).any(axis=1)
-            & self._first_order_rows(lcp, terms)
-        )
-        return degenerate
-
-    def _degenerate_event_values(
-        self, topology: _Topology, x: np.ndarray, u: np.ndarray, M: np.ndarray, q: np.ndarray
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """First-order slack (V/s) of the degenerate entries of ``topology`` and its rounding allowance.
-
-        Args:
-            topology: The current topology.
-            x: States as the LCP sees them (:meth:`_lcp_state`).
-            u: Inputs.
-            M: Numeric diode LCP matrix at ``(x, u)``.
-            q: Numeric diode LCP vector at ``(x, u)``.
-        """
-        conducting = self._diode_modes()
-        currents = np.zeros(conducting.size, dtype=float)
-        idx_c = np.flatnonzero(conducting)
-        if idx_c.size:
-            currents[idx_c] = self._mode_slack(M, q, conducting)[idx_c]
-        rows = np.flatnonzero(topology.degenerate)
-        slack, scale, n_terms = self._first_order_slack(self._switch_mask(), conducting, rows, x, u, currents)
-        return slack, rounding_bound(scale, n_terms)
-
     def _diode_modes_need_lcp(self, switch_mask: int, x: np.ndarray, u: np.ndarray) -> bool:
-        """Whether the diode LCP has to be solved at this point.
+        """Whether the diode modes have to be decided at this point.
 
-        The LCP is the global mode decision and is only needed when the current
-        modes can be invalid: on the first update of a run, after a switch
-        toggled (``M`` and ``q`` change with the switch topology), or when a
-        diode slack reports an inconsistent mode (the engine's probe just past a
-        located zero crossing, or a step end past a crossing that was not
-        located). On an ordinary step the slack check, a closed form on the
-        cached LCP matrices (:meth:`diode_event_values`), replaces the LCP: the
-        current modes are still an LCP solution unless a slack entry is negative
-        beyond its rounding allowance (:meth:`_event_rounding_band`, only
-        evaluated when an entry is negative at all).
+        The decision is needed on the first update of a run, after a switch
+        toggled (``M`` and ``q`` change with the switch topology), and whenever a
+        diode slack is not positive beyond its rounding allowance
+        (:meth:`diode_event_values`, :meth:`_event_rounding_band`):
+
+        - a slack below ``-band`` reports an inconsistent mode (the engine's probe
+          just past a located zero crossing, or a step end past a crossing that
+          was not located);
+        - a slack within ``band`` of zero is a tie, which the LCP does not decide
+          and which :meth:`_resolve_mode_ties` settles against the original model.
+          A diode that carries an inductor's only current path is such a tie at
+          every point of the blocking interval (its shunt slack is identically
+          zero), so its mode is re-tested on every step and turns on at the step
+          whose source voltage makes blocking inconsistent.
+
+        On every other step the slack check, one matrix-vector product on the
+        cached slack map, replaces the decision: the current modes are still the
+        LCP solution.
         """
         if self._last_switchmap_key is None:
             return True
         if self._switch_mask_of(self._last_switchmap_key) != switch_mask:
             return True
         slack = self.diode_event_values(x, u)
-        if np.all(slack >= 0.0):
-            return False
-        return bool(np.any(slack < -self._event_rounding_band(x, u, slack)))
+        return bool(np.any(slack <= self._event_rounding_band(x, u, slack)))
 
     def _event_rounding_band(self, x: np.ndarray, u: np.ndarray, slack: np.ndarray) -> np.ndarray:
         """Rounding allowance of each entry of :meth:`diode_event_values` at ``(x, u)``.
-
-        That of the slack of the current modes (:meth:`_slack_rounding_band`), and
-        for the degenerate entries of the current topology that of their
-        first-order slack.
 
         Args:
             x: State values in ``state_vars`` order.
             u: Input values in ``input_vars`` order.
             slack: The event values at ``(x, u)``.
         """
-        x_lcp = self._lcp_state(x)
-        conducting = self._diode_modes()
-        M, q = self.compute_diode_lcp_matrices(x_lcp, u)
-        band = self._slack_rounding_band(x_lcp, u, np.asarray(M, dtype=float), conducting, slack)
-        topology = self._current_topology()
-        if topology is not None and topology.degenerate.any():
-            band[topology.degenerate] = self._degenerate_event_values(topology, x_lcp, u, M, q)[1]
-        return band
+        x_shunt = self._shunt_state(x)
+        M, _ = self.compute_diode_lcp_matrices(x_shunt, u)
+        return self._slack_rounding_band(x_shunt, u, np.asarray(M, dtype=float), self._diode_modes(), slack)
 
     def update(
         self,
@@ -1148,14 +1009,15 @@ class ElectricalODE(ODE):
         ``w . i_D = 0``, one entry per diode and phase
         (:meth:`compute_diode_lcp_matrices`). Fixing the current modes (``C``
         conducting, ``B`` blocking) means ``w_C = 0`` and ``i_B = 0``, which leaves
-        the closed form::
-
-            i_C = -M[C,C]^-1 q[C]          currents of the conducting entries (A)
-            w_B = M[B,C] i_C + q[B]        reverse voltages of the blocking entries (V)
+        the currents of the conducting entries and the reverse voltages of the
+        blocking ones as one affine map of the states and inputs
+        (:meth:`_mode_map`), so evaluating all of them is one matrix-vector
+        product on the cached map.
 
         The event function of entry ``k`` is the LCP variable its current mode
-        requires to be non-negative: the current ``i_D`` (A) of a conducting entry
-        and the reverse voltage ``w = -v_D`` (V) of a blocking one. They are kept
+        requires to be non-negative: the current ``i_D`` (A) of a conducting entry,
+        so that it turns off at ``i_D <= 0``, and the reverse voltage ``w = -v_D``
+        (V) of a blocking one, so that it turns on at ``v_D > 0``. They are kept
         in these natural units, so that the engine's crossing threshold
         (``event_tol``, by default ``abs_tol``, which scipy likewise applies to
         current and voltage states alike) treats them like states. (Dividing the
@@ -1165,19 +1027,16 @@ class ElectricalODE(ODE):
         set is an LCP solution; the first entry to cross below zero marks the
         instant at which the modes have to change. Because it is built from the
         same shunt model and matrices as the mode detection, and :meth:`update`
-        re-decides the modes as soon as an entry is negative beyond its rounding
-        allowance (:meth:`_event_rounding_band`), an event located on this function
-        is always one that :meth:`update` acts on, and the located root is the
-        shunt-model root the LCP flips on. The states are taken as the LCP sees
-        them (:meth:`_lcp_state`).
+        re-decides the modes as soon as an entry is not positive beyond its
+        rounding allowance (:meth:`_diode_modes_need_lcp`), an event located on
+        this function is always one that :meth:`update` acts on, and the located
+        root is the shunt-model root the LCP flips on.
 
-        Exception: the slack of a ``degenerate`` blocking entry (one whose reverse
-        voltage depends only on states the topology holds constant, e.g. a diode in
-        series with an inductor it cuts off, see :meth:`_degenerate_entries`) is
-        constant, so its first-order slack (V/s) takes its place: the rate at which
-        its reverse voltage would change (:meth:`_first_order_slack`), negative
-        when the circuit drives current forward through it. The LCP decides such a
-        tie by the same first-order problem (:meth:`_first_order_modes`).
+        An entry the shunt model leaves identically zero (a diode that carries an
+        inductor's only current path: ``w = R_shunt (i_D - i_L)`` with ``i_L``
+        held at zero by the blocking topology) has no crossing to locate. It is a
+        tie at every point instead, which :meth:`_diode_modes_need_lcp` turns into
+        a mode decision on every step.
 
         Args:
             x: State values in ``state_vars`` order.
@@ -1192,26 +1051,102 @@ class ElectricalODE(ODE):
 
         conducting = self._diode_modes()
         switch_mask = self._switch_mask()
-        x_lcp = self._lcp_state(x)
-        topology = self._current_topology(self._mode_key(conducting, switch_mask))
+        lcp = self._lcp_matrices(switch_mask)
+        args = self._lcp_arg_values(lcp.n_states, lcp.n_inputs, self._shunt_state(x), u)
         # The engine evaluates the slack at a step end and update() re-checks it at
-        # the same point to decide whether the LCP is needed: memoize the last value.
-        memo_key = (
-            topology is not None,
-            switch_mask,
-            conducting.tobytes(),
-            self._values_key(x_lcp),
-            self._values_key(u),
-        )
+        # the same point to decide whether the modes need deciding: memoize the last value.
+        memo_key = (switch_mask, conducting.tobytes(), self._values_key(args))
         if self._slack_memo is not None and self._slack_memo[0] == memo_key:
             return self._slack_memo[1].copy()
 
-        M, q = self.compute_diode_lcp_matrices(x_lcp, u)
-        g = self._mode_slack(np.asarray(M, dtype=float), np.asarray(q, dtype=float).reshape(-1), conducting)
-        if topology is not None and topology.degenerate.any():
-            g[topology.degenerate] = self._degenerate_event_values(topology, x_lcp, u, M, q)[0]
+        g = self._mode_map(switch_mask, conducting)[0] @ args
         self._slack_memo = (memo_key, g)
         return g.copy()
+
+    def _shunt_state(self, x: np.ndarray) -> np.ndarray:
+        """States as the LCP's shunt model has to read them: consistent with the committed topology.
+
+        A dependent state entered the committed topology at the value its cut sets
+        or loops give (to within :attr:`continuity_atol`, see
+        :meth:`_check_state_continuity`), and the topology holds it there
+        (``der(x) = 0`` for a frozen state), so the integrator keeps whatever
+        residue it entered with. The shunt model reads such a residue as a diode
+        voltage of ``R_shunt i_L``: a cut-off inductor current of 1e-17 A becomes a
+        reverse voltage of 1e-12 V, which is far beyond the rounding allowance of
+        the shunt slack and would report a healthy blocking diode for the rest of
+        the interval, whatever the source does. Applying the topology's own
+        algebraic constraint to its own states (``x = P x``) removes that residue
+        before the slack and the LCP are evaluated.
+
+        This is a constraint of the committed topology on its states, not a
+        decision about the diode modes: the mode decision tests the states as they
+        are, against the original model (:meth:`_mode_feasible`), so a state that
+        has really left the constraint changes the mode instead of being projected
+        onto it.
+
+        It applies to the topology committed by the last :meth:`update` of a run,
+        in which the states evolved. Before the first update the states come from
+        outside (initial values, an operating point) and are taken as given.
+
+        Args:
+            x: State values in ODE state order.
+        """
+        x = np.asarray(x, dtype=float).reshape(-1)
+        topology = self._topology if self._last_switchmap_key is not None else None
+        if topology is None or topology.projection is None or x.size != topology.projection.shape[0]:
+            return x
+        return topology.projection @ x
+
+    def _mode_map(self, switch_mask: int, conducting: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        """Slack of a conduction mode as one affine map of ``[x; u]``.
+
+        Fixing the mode (``C`` conducting, ``B`` blocking) in the diode LCP
+        ``w = M z + q`` with ``q = Q [x; u]`` means ``w_C = 0`` and ``z_B = 0``,
+        which leaves the closed form of :meth:`diode_event_values` as a map of the
+        states and inputs::
+
+            i_C = -M[C,C]^-1 Q_C [x; u]
+            w_B = (Q_B - M[B,C] M[C,C]^-1 Q_C) [x; u]
+
+        so evaluating the slack of all entries is one matrix-vector product.
+        Cached per switch topology and conduction mode.
+
+        Args:
+            switch_mask: Switch topology (:meth:`_switch_mask`).
+            conducting: Boolean conduction mode per diode entry.
+
+        Returns:
+            Tuple of the map ``G`` (one row per diode entry, one column per state
+            and input) and the magnitudes ``G_abs`` of the terms its rows were
+            computed from (for the rounding allowance).
+        """
+        conducting = np.asarray(conducting, dtype=bool)
+        key = (switch_mask, conducting.tobytes())
+        cached = self._mode_map_cache.get(key)
+        if cached is not None:
+            return cached
+        lcp = self._lcp_matrices(switch_mask)
+        idx_c = np.flatnonzero(conducting)
+        idx_b = np.flatnonzero(~conducting)
+        G = np.zeros_like(lcp.Q)
+        G_abs = np.zeros_like(lcp.Q_abs)
+        G[idx_b] = lcp.Q[idx_b]
+        G_abs[idx_b] = lcp.Q_abs[idx_b]
+        if idx_c.size:
+            M_cc = lcp.M[np.ix_(idx_c, idx_c)]
+            try:
+                Z = np.linalg.solve(M_cc, lcp.Q[idx_c])
+            except np.linalg.LinAlgError:
+                logging.debug("Singular conducting-diode block in the diode LCP; using least squares")
+                Z = np.linalg.lstsq(M_cc, lcp.Q[idx_c], rcond=None)[0]
+            G[idx_c] = -Z
+            G_abs[idx_c] = np.abs(Z)
+            if idx_b.size:
+                M_bc = lcp.M[np.ix_(idx_b, idx_c)]
+                G[idx_b] -= M_bc @ Z
+                G_abs[idx_b] += np.abs(M_bc) @ np.abs(Z)
+        self._mode_map_cache[key] = (G, G_abs)
+        return G, G_abs
 
     def _mode_slack(self, M: np.ndarray, q: np.ndarray, conducting: np.ndarray) -> np.ndarray:
         """Closed-form slack of a conduction mode (see :meth:`diode_event_values`).
@@ -1274,53 +1209,49 @@ class ElectricalODE(ODE):
         q_scale, n_q_terms = self._q_rounding_scale(x, u)
         return mode_rounding_band(M, conducting, slack, q_scale, len(slack) + n_q_terms)
 
-    def _mode_consistent(self, x: np.ndarray, u: np.ndarray, M: np.ndarray, q: np.ndarray, modes: np.ndarray) -> bool:
-        """Whether a conduction mode is an LCP solution at ``(x, u)`` within rounding (no slack below its allowance)."""
-        slack = self._mode_slack(M, q, modes)
-        return bool(np.all(slack >= -self._slack_rounding_band(x, u, M, modes, slack)))
-
     def _resolve_mode_ties(
         self,
         x: np.ndarray,
+        x_shunt: np.ndarray,
         u: np.ndarray,
         M: np.ndarray,
         q: np.ndarray,
         candidate: np.ndarray,
         current: np.ndarray,
     ) -> np.ndarray:
-        """Final conduction modes from the LCP solution: ties are decided at first order or keep their mode.
+        """Final conduction modes from the LCP solution: ties are decided against the original model.
 
         An entry whose slack in the candidate mode is within its rounding
         allowance of zero (a tie) has a current and a reverse voltage that are
         both indistinguishable from zero. The LCP solution is then degenerate in
         that entry: it satisfies the equations of both modes (``v_D = 0`` and
         ``i_D = 0``), so it does not decide the mode, even where it is unique
-        (e.g. at ``x = 0, u = 0``, where ``q = 0``):
+        (e.g. at ``x = 0, u = 0``, where ``q = 0``). The shunt model cannot decide
+        it either: a diode that carries an inductor's only current path sees
+        ``w = R_shunt (i_D - i_L) = 0`` for every source value, because its shunt
+        resistor carries the inductor current.
 
-        - A tie whose slack depends on the states only is decided by how its slack
-          changes, the first-order LCP (:meth:`_first_order_modes`). E.g. a diode
-          in series with an inductor at zero current: its slack is
-          ``-R_shunt i_L = 0`` whatever the source voltage, but the source drives
-          ``der(i_L)``, so the diode conducts exactly when it is forward-biased.
-        - The other ties (their first-order slack would need the input
-          derivatives, which are not known) and the ties that are ties at first
-          order too keep their current mode as long as the resulting mode is
-          consistent within rounding, which avoids topology changes decided by
-          rounding alone; the engine decides them just past an event, where the
-          slack is beyond rounding.
-        - If the topology of that mode fails the sanity checks, a mode of these
-          undecided ties whose topology passes them is taken instead
-          (:meth:`_admissible_tie_modes`): at a tie both modes are consistent.
+        The original model does. Substituting the tie's modes into it brings in
+        the equations that combination implies, which the LCP's own model does not
+        have: for a source in series with a diode and an inductor at ``i_L = 0``,
+        blocking cuts the inductor off, so ``der(i_L) = 0``, ``v_L = 0`` and
+        ``v_D = v_in`` — a contradiction with ``v_D <= 0`` as soon as the source
+        turns positive, which leaves conducting (``v_D = 0``, ``i_D = i_L = 0``) as
+        the only mode that fits. The tie entries therefore take the first
+        combination that fits the original model
+        (:meth:`_feasible_tie_modes`, :meth:`_mode_feasible`), the committed modes
+        first so that nothing moves on rounding alone.
 
-        The candidate is checked the same way: a candidate that violates its own
-        slack beyond rounding is no LCP solution.
+        The candidate is checked the same way at zero order: a candidate that
+        violates its own slack beyond rounding is no LCP solution.
 
         Args:
-            x: State values in ``state_vars`` order, as the LCP sees them
-                (:meth:`_lcp_state`).
+            x: State values in ``state_vars`` order, as they are.
+            x_shunt: The same states as the shunt model reads them
+                (:meth:`_shunt_state`), which the slack and its allowance use.
             u: Input values in ``input_vars`` order.
-            M: Numeric diode LCP matrix at ``(x, u)``.
-            q: Numeric diode LCP vector at ``(x, u)``.
+            M: Numeric diode LCP matrix at ``(x_shunt, u)``.
+            q: Numeric diode LCP vector at ``(x_shunt, u)``.
             candidate: Conduction mode of the LCP solution (positive currents).
             current: Conduction mode before the decision.
 
@@ -1332,7 +1263,7 @@ class ElectricalODE(ODE):
                 message names the diode entries.
         """
         slack = self._mode_slack(M, q, candidate)
-        band = self._slack_rounding_band(x, u, M, candidate, slack)
+        band = self._slack_rounding_band(x_shunt, u, M, candidate, slack)
         if np.any(slack < -band):
             names = self._diode_entry_names()
             violated = [
@@ -1343,165 +1274,224 @@ class ElectricalODE(ODE):
         ties = slack <= band
         if not np.any(ties):
             return candidate
-        resolved = candidate.copy()
-        decided, modes = self._first_order_modes(x, u, M, q, candidate & ~ties, ties)
-        resolved[decided] = modes[decided]
-        if decided.any() and not self._mode_consistent(x, u, M, q, resolved):
-            resolved = candidate.copy()
-            decided[:] = False
-        undecided = ties & ~decided
-        kept = np.where(undecided, current, resolved)
-        preferred = resolved
-        if not np.array_equal(kept, resolved) and self._mode_consistent(x, u, M, q, kept):
-            preferred = kept
-        return self._admissible_tie_modes(x, u, M, q, preferred, undecided)
+        return self._feasible_tie_modes(x, u, candidate, current, ties)
 
-    def _admissible_tie_modes(
+    def _feasible_tie_modes(
         self,
         x: np.ndarray,
         u: np.ndarray,
-        M: np.ndarray,
-        q: np.ndarray,
-        preferred: np.ndarray,
-        undecided: np.ndarray,
+        candidate: np.ndarray,
+        current: np.ndarray,
+        ties: np.ndarray,
     ) -> np.ndarray:
-        """Modes of the undecided tie entries whose topology passes the sanity checks.
+        """First mode combination of the tie entries that fits the original model.
 
-        At a tie both modes of the entry are consistent, so the topology decides
-        between them: ``preferred`` (the ties keep their mode) is taken if its
-        topology passes the sanity checks (:meth:`_passes_sanity_checks`);
-        otherwise the undecided ties all conducting, then all blocking, the first
-        of them that is consistent within rounding and passes. E.g. a current
-        source whose only path is a diode, at zero source current: blocking would
-        leave the source in an open circuit, so the diode conducts. Only these
-        uniform alternatives are tried, so a mix (one tie conducting, another
-        blocking) is not found. If none passes, ``preferred`` is returned, and
-        compiling its topology raises the topology error.
+        The entries outside ``ties`` keep the candidate's modes. At a tie both
+        modes of an entry are consistent with the LCP, and more than one
+        combination can fit the original model (a diode at zero current fits
+        ``i_D >= 0`` conducting and ``v_D <= 0`` blocking whenever its reverse
+        voltage is negative), so the order of the attempts is the preference:
+
+        1. the committed modes, so that nothing moves on rounding alone;
+        2. the combinations of the tie entries by rising number of conducting
+           entries, so that a tie conducts only where no combination with fewer
+           conducting ties fits. A three-phase diode whose phases see
+           ``[+3, -3, +3] V`` at zero current is decided here: all blocking fails
+           on phases a and c, one conducting tie fails on the other forward phase,
+           and the first combination that fits is a and c conducting with b
+           blocking.
+
+        The combinations are enumerated while there are at most
+        ``MAX_EXHAUSTIVE_TIE_ENTRIES`` tie entries; beyond that only the uniform
+        alternatives (all blocking, the candidate, all conducting) follow the
+        committed modes. The first combination :meth:`_mode_feasible` accepts is
+        returned. If none is accepted the candidate is returned unchanged, and
+        compiling its topology reports the error.
 
         Args:
-            x: State values, as the LCP sees them (:meth:`_lcp_state`).
-            u: Input values.
-            M: Numeric diode LCP matrix at ``(x, u)``.
-            q: Numeric diode LCP vector at ``(x, u)``.
-            preferred: Modes after the tie rules (consistent within rounding).
-            undecided: Tie entries that neither the LCP nor the first-order LCP
-                decides.
+            x: State values in ``state_vars`` order.
+            u: Input values in ``input_vars`` order.
+            candidate: Conduction mode of the LCP solution.
+            current: Conduction mode before the decision.
+            ties: Entries whose mode the LCP does not decide.
 
         Returns:
             Boolean conduction mode per diode entry.
         """
-        if not undecided.any() or self._passes_sanity_checks(preferred):
-            return preferred
-        for conducting in (True, False):
-            alternative = np.where(undecided, conducting, preferred)
-            if np.array_equal(alternative, preferred):
+        candidate = np.asarray(candidate, dtype=bool)
+        attempts = [np.where(ties, current, candidate)]
+        tie_rows = np.flatnonzero(ties)
+        if tie_rows.size <= MAX_EXHAUSTIVE_TIE_ENTRIES:
+            for combination in sorted(itertools.product([False, True], repeat=tie_rows.size), key=sum):
+                modes = candidate.copy()
+                modes[tie_rows] = combination
+                attempts.append(modes)
+        else:
+            attempts += [np.where(ties, False, candidate), candidate, np.where(ties, True, candidate)]
+        names = self._diode_entry_names()
+        seen = set()
+        for modes in attempts:
+            modes = np.asarray(modes, dtype=bool)
+            key = modes.tobytes()
+            if key in seen:
                 continue
-            if self._mode_consistent(x, u, M, q, alternative) and self._passes_sanity_checks(alternative):
-                names = [name for name, flag in zip(self._diode_entry_names(), undecided) if flag]
+            seen.add(key)
+            if self._mode_feasible(modes, x, u):
                 logging.debug(
-                    f"Tie entries {names} set {'conducting' if conducting else 'blocking'}: the topology of their "
-                    "current mode fails the sanity checks"
+                    "Tie entries "
+                    f"{[f'{names[row]}: {bool(modes[row])}' for row in tie_rows]} "
+                    "fit the original model"
                 )
-                return alternative
-        return preferred
+                return modes
+        logging.debug(
+            f"No mode of the tie entries {[names[row] for row in tie_rows]} fits the original model; "
+            "keeping the LCP candidate"
+        )
+        return candidate
 
-    def _passes_sanity_checks(self, modes: np.ndarray) -> bool:
-        """Whether the topology of the current switch positions with the diode modes ``modes`` passes the sanity checks.
+    def _mode_feasible(self, modes: np.ndarray, x: np.ndarray, u: np.ndarray) -> bool:
+        """Whether the diode mode combination ``modes`` fits the original model at ``(x, u)``.
 
-        A compiled topology (:attr:`switchmap`) has passed them; other results are
-        cached per topology key. The diode modes are restored afterwards.
+        The combination is feasible when its own topology has a circuit solution,
+        the states and inputs satisfy the equations that topology imposes on them
+        (a dependent state must follow from the independent ones, e.g. ``i_L = 0``
+        for an inductor that blocking diodes cut off, and an implied equation such
+        as ``I1 = 0`` for a cut-off current source must hold), and every diode
+        entry satisfies the sign condition of its mode: ``i_D >= 0`` conducting,
+        ``v_D <= 0`` blocking. An entry whose quantity the equations leave open
+        (the voltage split of blocking diodes in series, the current split of
+        conducting diodes in parallel) imposes no condition.
+
+        Every comparison carries the rounding allowance of the terms the value was
+        computed from (:func:`~pecanet.electrical.lcp.rounding_bound`), so a value
+        that cannot be told apart from zero in double precision satisfies either
+        sign, and at least :attr:`continuity_atol`, the resolution of the states.
+        Both are needed: a diode current and a dependent state are states, which
+        carry the integrator's resolution, so a frozen inductor current the
+        integrator left a residue away from zero stays consistent with
+        ``i_L = 0`` and with ``i_D >= 0``, and a deviation
+        :meth:`_check_state_continuity` accepts as continuous cannot flip a diode
+        here.
+
+        Args:
+            modes: Boolean conduction mode per diode entry.
+            x: State values in ``state_vars`` order.
+            u: Input values in ``input_vars`` order.
+        """
+        modes = np.asarray(modes, dtype=bool)
+        feasibility = self._mode_feasibility(modes)
+        if not feasibility.solvable:
+            return False
+        n_states = feasibility.independent.size
+        values = self._lcp_arg_values(n_states, self._n_inputs, x, u)
+        args = np.concatenate(
+            [values[:n_states][feasibility.independent], values[n_states:][self._circuit_input_idx]]
+        )
+        args_abs = np.abs(args)
+        n_terms = args.size + 1
+
+        implied = feasibility.implied
+        if implied.size and np.any(
+            np.abs(implied @ args) > rounding_bound(np.abs(implied) @ args_abs, n_terms)
+        ):
+            return False
+
+        if feasibility.dependent_idx.size:
+            rows = feasibility.dependent_rows
+            actual = values[:n_states][feasibility.dependent_idx]
+            scale = np.abs(rows) @ args_abs + np.abs(actual)
+            # The same tolerance as the continuity check (:meth:`_check_state_continuity`):
+            # a deviation it accepts as continuous must not flip a diode here either.
+            tolerance = np.maximum(rounding_bound(scale, n_terms + 1), self.continuity_atol)
+            if np.any(np.abs(rows @ args - actual) > tolerance):
+                return False
+
+        rows = np.where(modes[:, None], feasibility.current_rows, feasibility.voltage_rows)
+        undetermined = np.where(modes, feasibility.current_undetermined, feasibility.voltage_undetermined)
+        # Conducting entries need i_D >= 0, blocking ones v_D <= 0, i.e. -v_D >= 0.
+        # The diode current of a conducting entry is a state or a combination of
+        # states (the current of the inductors in its branch), so it carries the
+        # integrator's resolution: the sign tests allow at least continuity_atol,
+        # the same threshold the engine applies to the diode slacks themselves
+        # (``event_tol``, by default ``abs_tol``).
+        signed = np.where(modes, 1.0, -1.0) * (rows @ args)
+        allowance = np.maximum(rounding_bound(np.abs(rows) @ args_abs, n_terms), self.continuity_atol)
+        return bool(np.all(undetermined | (signed >= -allowance)))
+
+    def _mode_feasibility(self, modes: np.ndarray) -> _ModeFeasibility:
+        """Cached feasibility maps of a diode mode combination (:class:`_ModeFeasibility`).
+
+        The diode modes of the model are restored afterwards.
 
         Args:
             modes: Boolean conduction mode per diode entry.
         """
-        key = self._mode_key(modes)
-        if key in self.switchmap:
-            return True
-        passes = self._sanity_cache.get(key)
-        if passes is None:
-            saved = self._diode_modes()
-            self._set_diode_modes(modes)
-            try:
-                passes = not CircuitSanityChecker(self.electrical_model).check_all(raise_on_error=False)["errors"]
-            finally:
-                self._set_diode_modes(saved)
-            self._sanity_cache[key] = passes
-        return passes
+        key = self._mode_key(np.asarray(modes, dtype=bool))
+        cached = self._feasibility_cache.get(key)
+        if cached is not None:
+            return cached
+        saved = self._diode_modes()
+        self._set_diode_modes(modes)
+        try:
+            feasibility = self._solve_mode_feasibility()
+        finally:
+            self._set_diode_modes(saved)
+        self._feasibility_cache[key] = feasibility
+        return feasibility
 
-    def _first_order_modes(
-        self,
-        x: np.ndarray,
-        u: np.ndarray,
-        M: np.ndarray,
-        q: np.ndarray,
-        strict: np.ndarray,
-        ties: np.ndarray,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """Decide tie entries by the first-order LCP where their slack depends on the states only.
-
-        At a tie the current and the reverse voltage are both zero. With the
-        entries ``C`` that conduct beyond rounding fixed (``strict``) and the ties
-        ``T1`` that have a first-order slack (:meth:`_first_order_rows`), the
-        derivatives of the tie currents ``z'`` and reverse voltages ``w'`` solve
-        the first-order LCP::
-
-            w'_T1 = S z'_T1 + s,   z'_T1 >= 0,  w'_T1 >= 0,  z'_T1 . w'_T1 = 0
-            S = M_T1,T1 - M_T1,C M_CC^-1 M_C,T1,   s = W_x der(x)
-
-        with the state derivatives of the shunt model at the zero-order currents
-        (:meth:`_first_order_slack`). Ties whose slack has input terms would need
-        the input derivatives, which are not known; they are not decided here, and
-        their ``z'`` is taken as zero. An entry of ``T1`` conducts if its ``z'`` is
-        positive beyond rounding and blocks if its ``w'`` is; otherwise (a tie at
-        first order too, or a first-order LCP without solution) it is not decided.
-
-        Args:
-            x: States as the LCP sees them (:meth:`_lcp_state`).
-            u: Inputs.
-            M: Numeric diode LCP matrix at ``(x, u)``.
-            q: Numeric diode LCP vector at ``(x, u)``.
-            strict: Entries conducting beyond rounding in the LCP solution.
-            ties: Tie entries.
+    def _solve_mode_feasibility(self) -> _ModeFeasibility:
+        """Solve the original model's tableau of the current modes for the feasibility maps.
 
         Returns:
-            Tuple of the mask of decided entries and their modes (valid where decided).
+            The :class:`_ModeFeasibility` of the current switch positions and
+            diode modes; ``solvable`` is False when the topology fails the sanity
+            checks or its tableau does not determine what the ODE needs.
         """
-        decided = np.zeros(ties.size, dtype=bool)
-        modes = np.zeros(ties.size, dtype=bool)
-        switch_mask = self._switch_mask()
-        tie_rows = np.flatnonzero(ties)
-        T1 = tie_rows[self._first_order_rows(self._lcp_matrices(switch_mask), self._slack_terms(switch_mask, strict, tie_rows))]
-        if not T1.size:
-            return decided, modes
-        idx_c = np.flatnonzero(strict)
-        currents = np.zeros(ties.size, dtype=float)
-        S = M[np.ix_(T1, T1)]
-        if idx_c.size:
-            currents[idx_c] = self._mode_slack(M, q, strict)[idx_c]
-            M_cc = M[np.ix_(idx_c, idx_c)]
-            try:
-                Y = np.linalg.solve(M_cc, M[np.ix_(idx_c, T1)])
-            except np.linalg.LinAlgError:
-                Y = np.linalg.lstsq(M_cc, M[np.ix_(idx_c, T1)], rcond=None)[0]
-            S = S - M[np.ix_(T1, idx_c)] @ Y
-        s, s_scale, n_terms = self._first_order_slack(switch_mask, strict, T1, x, u, currents)
+        n_phases = self.electrical_model.n_phases
+        entries = [(diode.name, phase) for diode in self._diode_components() for phase in range(n_phases)]
+        empty_rows = np.zeros((len(entries), 0), dtype=float)
+        empty_flags = np.zeros(len(entries), dtype=bool)
+        unsolvable = _ModeFeasibility(
+            False,
+            np.zeros(0, dtype=bool),
+            np.zeros((0, 0), dtype=float),
+            np.zeros((0, 0), dtype=float),
+            np.zeros(0, dtype=int),
+            empty_rows,
+            empty_rows,
+            empty_flags,
+            empty_flags,
+        )
+        checker = CircuitSanityChecker(self.electrical_model)
+        if checker.check_all(raise_on_error=False)["errors"]:
+            return unsolvable
         try:
-            _, z_rate, _ = LCP(S, s).solve()
-        except RuntimeError as exc:
-            logging.debug(f"First-order diode LCP has no solution ({exc}); the ties keep their modes")
-            return decided, modes
-        positive = z_rate > 0.0
-        slack = self._mode_slack(S, s, positive)
-        band = mode_rounding_band(S, positive, slack, s_scale, n_terms + T1.size)
-        decided[T1] = slack > band
-        modes[T1] = positive
-        names = self._diode_entry_names()
-        for row, is_decided, is_positive, value in zip(T1, decided[T1], positive, slack):
-            logging.debug(
-                f"  {names[row]}: tie at zero order, first order "
-                f"{('conducting' if is_positive else 'blocking') if is_decided else 'tie'} ({value:.6e})"
+            # The same requirements as :meth:`_compile_topology` (the state
+            # derivatives, the outputs and the dependent states): a combination
+            # whose equations do not determine them cannot be committed, e.g. two
+            # antiparallel diodes conducting, whose current split is open.
+            tableau, solution, _, independent = self._solve_tableau(
+                dependencies=checker.get_state_dependencies()
             )
-        return decided, modes
+        except (ValueError, RuntimeError) as exc:
+            logging.debug(f"Mode combination has no circuit solution: {exc}")
+            return unsolvable
+
+        state_cols = self._ode_columns(tableau, "state")
+        dependent_idx = np.flatnonzero(~independent)
+        current_cols = [tableau.column(CURRENT, name, phase) for name, phase in entries]
+        voltage_cols = [tableau.column(VOLTAGE, name, phase) for name, phase in entries]
+        return _ModeFeasibility(
+            True,
+            independent,
+            solution.implied,
+            solution.G[[state_cols[index] for index in dependent_idx]],
+            dependent_idx,
+            solution.G[current_cols],
+            solution.G[voltage_cols],
+            solution.undetermined[current_cols],
+            solution.undetermined[voltage_cols],
+        )
 
     def _initialize_diode_modes(self, modes: Sequence[Any]) -> None:
         """Set the conduction modes of the diodes.
@@ -2228,14 +2218,20 @@ class ElectricalODE(ODE):
         - If -v_D > 0: diode is reverse-biased (blocking), i_D = 0
         - If i_D > 0: diode is forward-biased (conducting), -v_D = 0
 
-        A diode entry conducts when its current in the LCP solution is positive
-        beyond rounding; entries whose current and reverse voltage are both within
-        rounding of zero (ties) are decided at first order where possible, else
-        keep their mode (:meth:`_resolve_mode_ties`).
+        The original model decides, the LCP proposes. The committed modes are
+        tested against the original model first (:meth:`_mode_feasible`) and kept
+        when they still fit it, so that neither a rounding-level residue on a
+        frozen state nor the shunt model's own view can move them: the shunt model
+        reads a cut-off inductor's residue as a forward current of
+        ``R_shunt i_L``, while the original model holds that state at the value its
+        cut set gives. Only when the committed modes no longer fit is the LCP
+        solved: an entry conducts when its current in the solution is positive
+        beyond rounding, and entries whose current and reverse voltage are both
+        within rounding of zero (ties) are decided against the original model too
+        (:meth:`_resolve_mode_ties`).
 
         Args:
-            state_values: Current values of state variables, as the LCP sees them
-                (:meth:`_lcp_state`)
+            state_values: Current values of state variables
             input_values: Current values of input variables
 
         Returns:
@@ -2246,23 +2242,30 @@ class ElectricalODE(ODE):
                 a diode forward-biased by a voltage source directly across it; the
                 message names the diode entries (:meth:`_infeasible_diodes`).
         """
-        M_np, q_np = self.compute_diode_lcp_matrices(state_values, input_values)
+        current = self._diode_modes()
+        if self._mode_feasible(current, state_values, input_values):
+            logging.debug("The committed diode modes still fit the original model; keeping them")
+            return current
+
+        shunt_values = self._shunt_state(state_values)
+        M_np, q_np = self.compute_diode_lcp_matrices(shunt_values, input_values)
         M_np = np.asarray(M_np, dtype=float)
         q_np = np.asarray(q_np, dtype=float).flatten()
 
-        current = self._diode_modes()
         try:
             w, z, info = LCP(M_np, q_np, z_init=current).solve()
         except RuntimeError as exc:
             raise ValueError(
-                f"No consistent diode modes: {self._infeasible_diodes(M_np, q_np, state_values, input_values)} "
+                f"No consistent diode modes: {self._infeasible_diodes(M_np, q_np, shunt_values, input_values)} "
                 f"(diode LCP solver: {exc})"
             ) from exc
 
         # Interpret solution: z represents diode currents. The solver returns values
         # within its rounding allowance as exact zeros, so a positive z is a current;
-        # ties within rounding are decided at first order or keep their mode.
-        conducting = self._resolve_mode_ties(state_values, input_values, M_np, q_np, z > 0.0, current)
+        # ties within rounding are decided against the original model.
+        conducting = self._resolve_mode_ties(
+            state_values, shunt_values, input_values, M_np, q_np, z > 0.0, current
+        )
 
         logging.debug(f"LCP solver converged in {info['pivots']} pivots")
         for name, is_conducting, z_val, w_val in zip(self._diode_entry_names(), conducting, z, w):
@@ -2386,8 +2389,7 @@ class ElectricalODE(ODE):
         """Update the conduction modes of all diodes from the LCP at ``(x, u)``.
 
         Args:
-            state_values: Current values of state variables, as the LCP sees them
-                (:meth:`_lcp_state`)
+            state_values: Current values of state variables
             input_values: Current values of input variables
 
         Returns:
