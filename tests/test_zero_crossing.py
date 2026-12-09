@@ -219,11 +219,12 @@ def _vrd_engine(v_input: float):
     return engine
 
 
-def test_blocking_diode_slack_is_its_reverse_voltage():
-    """Blocking and reverse biased: slack = -v_D ≈ |v| > 0; forward biased: ≈ -v < 0.
+def test_blocking_diode_slack_changes_sign_with_its_bias():
+    """A blocking diode's slack is positive while reverse biased, negative once forward biased.
 
-    The 1e5 Ohm shunt of the LCP model forms a divider with the 1 Ohm series
-    resistor, hence the 1e-5 relative deviation from the ideal value.
+    Its sign is what decides the mode and locates the commutation. Its magnitude
+    is the reverse voltage of the shunt model, hence a function of that model's
+    shunt resistance, and no part of the contract.
     """
     engine = _vrd_engine(-5.0)
     ode: ElectricalODE = engine.electrical_ode
@@ -233,9 +234,9 @@ def test_blocking_diode_slack_is_its_reverse_voltage():
     x = np.zeros(0)
     g = ode.event_values(0.0, x, np.array([-5.0]))
     assert g.shape == (1,)
-    assert g[0] == pytest.approx(5.0, rel=1e-4)
+    assert g[0] > 0.0
     g = ode.event_values(0.0, x, np.array([5.0]))
-    assert g[0] == pytest.approx(-5.0, rel=1e-4)
+    assert g[0] < 0.0
 
 
 def test_conducting_diode_slack_is_its_current():
@@ -304,7 +305,6 @@ def _bridge_lc_ode():
     """ElectricalODE of a bridge into R1 (1 kOhm) || (L1 -> C1), the validation rectifier's power stage.
 
     R1 sits across the bridge output, the 2.3 mH choke L1 leads to the 10 mF C1.
-    The 1e5 Ohm diode shunts of the LCP model give its matrix entries of 2.5e4 Ohm.
     """
     model = ElectricalModel("bridge_lc")
     model.add_node(0, is_ground=True)
@@ -324,20 +324,18 @@ def _bridge_lc_ode():
 def test_bridge_turns_on_at_a_forward_bias_far_below_event_tol():
     """A forward bias of 2e-7 V across the bridge turns D1 and D4 on.
 
-    Through the 1e5 Ohm shunts of the LCP model the pair then carries only about
-    4e-10 A. A fixed LCP resolution of 1e-8 A zeroed that current and left the
-    pair blocking at a reverse voltage of -2e-7 V, a mode that contradicts its
-    own slack.
+    The pair then carries a current far below any fixed resolution: a fixed LCP
+    resolution of 1e-8 A zeroed it and left the pair blocking at a reverse
+    voltage of -2e-7 V, a mode that contradicts its own slack. Only the mode is
+    asserted; how much current the pair carries depends on the shunt resistance
+    of the LCP model.
     """
     ode, model = _bridge_lc_ode()
-    names = [diode.name for diode in model.components.diodes]
     x = np.zeros(len(ode.state_vars))  # no choke current
     u = np.array([4e-7])               # V_ac forward biases D1 and D4 by 2e-7 V each
     assert ode.update(0.0, x, u) is True
     assert {diode.name for diode in model.components.diodes if diode.get_control_value()} == {"D1", "D4"}
-    g = ode.diode_event_values(x, u)
-    assert [g[names.index("D1")], g[names.index("D4")]] == pytest.approx([4.04e-10, 4.04e-10], rel=1e-2)
-    assert np.all(g >= 0.0)
+    assert np.all(ode.diode_event_values(x, u) >= 0.0)
 
 
 def test_rounding_tie_keeps_the_current_mode():
@@ -557,27 +555,39 @@ def test_halfwave_rectifier_without_events_lags_by_a_step():
 def test_bridge_rectifier_commutes_in_pairs_at_exact_instants():
     """Diode pairs of the damped bridge commute simultaneously where |v_in| = v_C.
 
-    The LCP models every diode with a 1e5 Ohm shunt. While one pair blocks with
-    the full reverse voltage, its shunts leak about v_C / 1e5 A through the 1 Ohm
-    series resistor, which shifts the other pair's threshold by that many volts
-    (about 1e-5 V here). The located instants are exact for that regularised
-    model, hence the 1e-4 V tolerance on the ideal-diode condition; the half-wave
-    test, which has no such leakage path, shows the root-finder precision.
+    The conducting pair turns off where its current ``(|v_in| - v_C) / Rs`` falls
+    to zero and the blocking pair turns on where ``|v_in|`` rises back above
+    ``v_C``: in the upper half wave both are the root of ``v_in - v_C``, in the
+    lower half wave the root of ``-v_in - v_C``. Four commutations per period,
+    five periods in 0.1 s: 20 in all, of which the turn-on at t = 0 is applied by
+    the first update (``sin`` rises from zero there) and the other 19 are located.
+
+    The residual is not the root-finder error, which the half-wave test shows at
+    1e-12 V: the events are located on the LCP's shunt model, whose blocking pair
+    leaks ``v_C / R_shunt`` through the 1 Ohm series resistor and so shifts the
+    other pair's threshold by about that many volts (8e-6 V here). The tolerance
+    therefore bounds the regularisation error, not the root finder.
     """
     engine, result = _run(_bridge_rc_models(), t_end=0.1)
     names = result["event_names"]
     assert sorted(names) == ["D1", "D2", "D3", "D4"]
     t_events = result["t_events"]
-    assert len(t_events) >= 8
     assert np.all(np.diff(t_events) > 0)
+    located = t_events[t_events > 0.0]
+    assert len(located) == 19
+    # The 20th commutation is the turn-on at t = 0: conducting from the first step
+    assert result["y"][-1][np.flatnonzero(result["t"] > 0.0)[0]] > 0.0
 
     pairs = {frozenset({"D1", "D4"}), frozenset({"D2", "D3"})}
     for idx in result["event_idx"]:
         assert frozenset(names[i] for i in idx) in pairs
 
-    v_c = _state_at_events(result, state_row=-1)
-    v_in = np.abs(np.sin(2 * pi * _F_GRID * t_events))
-    assert np.max(np.abs(v_in - v_c)) < 1e-4
+    v_c = _state_at_events(result, state_row=-1)[t_events > 0.0]
+    v_in = np.sin(2 * pi * _F_GRID * located)
+    upper = v_in > 0.0
+    assert np.any(upper) and not np.all(upper)
+    residual = np.where(upper, v_in - v_c, -v_in - v_c)
+    assert np.max(np.abs(residual)) < 2e-5
     assert result["y"][-1].min() >= -engine.settings.effective_event_tol
 
 
