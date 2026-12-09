@@ -10,10 +10,11 @@ rectifiers, where every commutation satisfies an exact analytic condition.
 
 import json
 import logging
-from math import pi
+from math import cos, exp, pi, sin
 
 import numpy as np
 import pytest
+from scipy.optimize import brentq
 
 from pecanet.electrical import (
     Capacitor,
@@ -487,6 +488,66 @@ def _bridge_rc_models(R_s=1.0, C=1e-3, R_load=10.0):
     return em, _sine_control("Vac_port")
 
 
+def _bridge_rc_commutation_instants(R_s=1.0, C=1e-3, R_load=10.0, amplitude=1.0, f=_F_GRID):
+    """Turn-on and turn-off instant of :func:`_bridge_rc_models` in one half wave of its steady state.
+
+    With ideal diodes the rectified bridge is a two-interval linear circuit, and
+    both commutations of a half wave are at ``|v_in| = v_C``: the blocking pair
+    becomes forward biased where ``|v_in|`` rises to ``v_C``, and the conducting
+    pair's current ``(|v_in| - v_C) / R_s`` reaches zero where ``|v_in|`` falls
+    back to it. Over a half wave ``|v_in| = amplitude sin(w t)``, so each interval
+    has a closed-form solution::
+
+        conducting:  v_C' = -a v_C + b sin(w t),  a = 1/(R_s C) + 1/(R_load C),
+                                                  b = amplitude / (R_s C)
+        blocking:    v_C' = -v_C / (R_load C)
+
+    Two unknowns remain, the instants themselves: ``t_off`` is the root of
+    ``v_C - |v_in|`` of the conducting solution started at ``t_on``, and the
+    blocking decay from ``t_off`` to ``t_on + T/2`` has to return to
+    ``|v_in|(t_on)``, since the steady state repeats every half wave. Both are
+    solved to machine precision with Brent's method.
+
+    Args:
+        R_s: Series resistance in Ohm.
+        C: Filter capacitance in F.
+        R_load: Load resistance in Ohm.
+        amplitude: Source amplitude in V.
+        f: Source frequency in Hz.
+
+    Returns:
+        ``(t_on, t_off)`` in seconds, in the first positive half wave.
+    """
+    w = 2 * pi * f
+    half = 1.0 / (2 * f)
+    a = 1.0 / (R_s * C) + 1.0 / (R_load * C)
+    b = amplitude / (R_s * C)
+    den = a * a + w * w
+
+    def v_in(t):
+        """Rectified source voltage in the first positive half wave."""
+        return amplitude * sin(w * t)
+
+    def v_conducting(t, t_on):
+        """v_C at t, conducting since t_on, where v_C(t_on) = v_in(t_on)."""
+        decay = exp(-a * (t - t_on))
+        forced = b * ((a * sin(w * t) - w * cos(w * t))
+                      - decay * (a * sin(w * t_on) - w * cos(w * t_on))) / den
+        return decay * v_in(t_on) + forced
+
+    def t_off_of(t_on):
+        """The instant in (t_on, T/2) where the conducting pair's current reaches zero."""
+        return brentq(lambda t: v_conducting(t, t_on) - v_in(t), t_on + half * 1e-6, half, xtol=1e-15)
+
+    def periodicity(t_on):
+        """v_C after the blocking decay less v_in at the next turn-on; zero in the steady state."""
+        t_off = t_off_of(t_on)
+        return v_conducting(t_off, t_on) * exp(-(t_on + half - t_off) / (R_load * C)) - v_in(t_on)
+
+    t_on = brentq(periodicity, half * 1e-6, half / 2.0, xtol=1e-15)
+    return t_on, t_off_of(t_on)
+
+
 def _run(models, t_end: float, event_detection: bool = True, max_step: float = 1e-3):
     """Initialize an Engine on ``models`` and run it to ``t_end``."""
     em, cm = models
@@ -551,29 +612,28 @@ def test_halfwave_rectifier_without_events_lags_by_a_step():
     assert np.max(np.abs(v_in - v_c)) > 1e-4
 
 
-def test_bridge_rectifier_commutes_in_pairs_at_exact_instants():
-    """Diode pairs of the damped bridge commute simultaneously where |v_in| = v_C.
+def test_bridge_rectifier_commutes_in_pairs_at_the_analytic_instants():
+    """Diode pairs of the damped bridge commute simultaneously, at the instants of the ideal circuit.
 
-    The conducting pair turns off where its current ``(|v_in| - v_C) / Rs`` falls
-    to zero and the blocking pair turns on where ``|v_in|`` rises back above
-    ``v_C``: in the upper half wave both are the root of ``v_in - v_C``, in the
-    lower half wave the root of ``-v_in - v_C``. Four commutations per period,
-    five periods in 0.1 s: 20 in all, of which the turn-on at t = 0 is applied by
-    the first update (``sin`` rises from zero there) and the other 19 are located.
+    The run has to reproduce the analytic steady-state instants
+    (:func:`_bridge_rc_commutation_instants`) although its solver steps are 1 ms.
+    Four commutations per period and five periods in 0.1 s make 20, of which the
+    turn-on at t = 0 is applied by the first update (``sin`` rises from zero
+    there) and the other 19 are located. C1 charges from zero over the first
+    period, so the comparison starts with the second.
 
-    The tolerance bounds the regularisation error of the LCP's shunt model, on
-    which the events are located: its blocking pair leaks ``v_C / R_shunt``
-    through the 1 Ohm series resistor, which shifts the other pair's threshold by
-    about that many volts, 8e-6 V here. The root finder itself reaches machine
-    precision, as the half-wave test shows at 1e-12 V.
+    Each threshold is moved by the leakage of the LCP model's blocking pair,
+    ``v_C / R_shunt`` through the 1 Ohm series resistor or about 8e-6 V, hence by
+    that voltage over the slope of the switching function: 2.5e-8 s at the turn-on
+    (321 V/s) and 1.4e-7 s at the turn-off (90 V/s). Without event location the
+    instants would be up to a whole step late.
     """
     engine, result = _run(_bridge_rc_models(), t_end=0.1)
     names = result["event_names"]
     assert sorted(names) == ["D1", "D2", "D3", "D4"]
     t_events = result["t_events"]
     assert np.all(np.diff(t_events) > 0)
-    located = t_events[t_events > 0.0]
-    assert len(located) == 19
+    assert len(t_events[t_events > 0.0]) == 19
     # The 20th commutation is the turn-on at t = 0: conducting from the first step
     assert result["y"][-1][np.flatnonzero(result["t"] > 0.0)[0]] > 0.0
 
@@ -581,12 +641,13 @@ def test_bridge_rectifier_commutes_in_pairs_at_exact_instants():
     for idx in result["event_idx"]:
         assert frozenset(names[i] for i in idx) in pairs
 
-    v_c = _state_at_events(result, state_row=-1)[t_events > 0.0]
-    v_in = np.sin(2 * pi * _F_GRID * located)
-    upper = v_in > 0.0
-    assert np.any(upper) and not np.all(upper)
-    residual = np.where(upper, v_in - v_c, -v_in - v_c)
-    assert np.max(np.abs(residual)) < 2e-5
+    t_on, t_off = _bridge_rc_commutation_instants()
+    half = 1.0 / (2 * _F_GRID)
+    k = np.arange(1, round(0.1 / half) + 1)
+    expected = np.sort(np.concatenate([t_on + k * half, t_off + k * half]))
+    steady = 1.0 / _F_GRID  # the first period charges C1 from zero
+    expected = expected[(expected > steady) & (expected < 0.1)]
+    np.testing.assert_allclose(t_events[t_events > steady], expected, atol=1e-6)
     assert result["y"][-1].min() >= -engine.settings.effective_event_tol
 
 

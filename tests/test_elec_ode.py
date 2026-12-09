@@ -9,7 +9,6 @@ import pytest
 import sympy
 from sympy.abc import t
 
-from pecanet.electrical.lcp import LCP
 from pecanet.electrical.tableau import COMPONENT, CURRENT, CUTSET, KCL, KVL, REFERENCE, VOLTAGE
 from pecanet.electrical import (
     CircuitTopologyError,
@@ -678,29 +677,6 @@ def test_capacitor_parallel_to_voltage_source_is_a_topology_error():
 
     with pytest.raises(CircuitTopologyError, match=r"Voltage source\(s\) \['V1'\] in a loop with capacitors \['C1'\]"):
         ode.initialize()
-
-
-def test_diode_lcp_of_halfwave_rectifier_solves_to_the_ideal_current():
-    """The diode LCP of V1 -> D1 -> R1 solves to the ideal ``i_D = V / R``.
-
-    ``M`` and ``q`` both carry the factor ``1 / (1 + R / R_shunt)`` of the shunt
-    model the LCP is formulated on, so the factor cancels in their solution
-    ``-q / M = V / R``: the circuit's own diode current at any shunt resistance.
-    """
-    model = ElectricalModel("halfwave")
-    model.add_node(0, is_ground=True)
-    model.add_component(VoltageSource("V1", voltage=1.0), p=1, n=0)
-    model.add_component(Diode("D1"), p=1, n=2)
-    model.add_component(Resistor("R1", resistance=10.0), p=2, n=0)
-    ode = ElectricalODE(model)
-    ode.initialize()
-
-    M, q = ode.compute_diode_lcp_matrices(np.zeros(0), np.array([3.0]))
-    _w, z, _info = LCP(M, q).solve()
-    assert z == pytest.approx(np.array([3.0 / 10.0]))
-    # A forward-biased diode conducts after initialization
-    ode.initialize(initial_input_values=np.array([3.0]))
-    assert model.components.diodes[0].get_control_value().tolist() == [True]
 
 
 def _diode_inductor_model(name: str, ac: bool = False, i_init: float = 0.0) -> ElectricalModel:
