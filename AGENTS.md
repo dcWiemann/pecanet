@@ -241,7 +241,7 @@
   `i_L = 0` the original model has `der(i_L) = 0`, hence `v_L = 0` and `v_D = V1`: blocking contradicts
   `v_D <= 0` as soon as the source turns positive, so the diode turns on there, with no first-order reasoning.
 - Everything evaluated on the shunt model (`diode_event_values`, its rounding band, `M` and `q`) takes the
-  states as consistent with the committed topology (`_shunt_state`: `x = P x`): the shunt model reads a frozen
+  states as consistent with the committed topology (`_projected_state`: `x = P x`): the shunt model reads a frozen
   inductor current's residue as a diode voltage of `R_shunt i_L`, which would report a healthy blocking diode
   for the rest of the interval. That is the topology's constraint on its own states, not a mode decision -
   `_mode_feasible` tests the states as they are.

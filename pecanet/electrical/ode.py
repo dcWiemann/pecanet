@@ -894,9 +894,9 @@ class ElectricalODE(ODE):
             u: Input values in ``input_vars`` order.
             slack: The event values at ``(x, u)``.
         """
-        x_shunt = self._shunt_state(x)
-        M, _ = self.compute_diode_lcp_matrices(x_shunt, u)
-        return self._slack_rounding_band(x_shunt, u, np.asarray(M, dtype=float), self._diode_modes(), slack)
+        x_projected = self._projected_state(x)
+        M, _ = self.compute_diode_lcp_matrices(x_projected, u)
+        return self._slack_rounding_band(x_projected, u, np.asarray(M, dtype=float), self._diode_modes(), slack)
 
     def update(
         self,
@@ -1052,7 +1052,7 @@ class ElectricalODE(ODE):
         conducting = self._diode_modes()
         switch_mask = self._switch_mask()
         lcp = self._lcp_matrices(switch_mask)
-        args = self._lcp_arg_values(lcp.n_states, lcp.n_inputs, self._shunt_state(x), u)
+        args = self._lcp_arg_values(lcp.n_states, lcp.n_inputs, self._projected_state(x), u)
         # The engine evaluates the slack at a step end and update() re-checks it at
         # the same point to decide whether the modes need deciding: memoize the last value.
         memo_key = (switch_mask, conducting.tobytes(), self._values_key(args))
@@ -1063,8 +1063,13 @@ class ElectricalODE(ODE):
         self._slack_memo = (memo_key, g)
         return g.copy()
 
-    def _shunt_state(self, x: np.ndarray) -> np.ndarray:
-        """States as the LCP's shunt model has to read them: consistent with the committed topology.
+    def _projected_state(self, x: np.ndarray) -> np.ndarray:
+        """The states projected onto the committed topology's own constraint, ``x = P x``.
+
+        ``P`` is the topology's :attr:`_Topology.projection`, the identity wherever
+        every state is independent, so this returns ``x`` unchanged unless the
+        topology makes a state dependent. The diode LCP and the shunt slack are
+        evaluated on these values, for the following reason.
 
         A dependent state entered the committed topology at the value its cut sets
         or loops give (to within :attr:`continuity_atol`, see
@@ -1212,7 +1217,7 @@ class ElectricalODE(ODE):
     def _resolve_mode_ties(
         self,
         x: np.ndarray,
-        x_shunt: np.ndarray,
+        x_projected: np.ndarray,
         u: np.ndarray,
         M: np.ndarray,
         q: np.ndarray,
@@ -1247,11 +1252,12 @@ class ElectricalODE(ODE):
 
         Args:
             x: State values in ``state_vars`` order, as they are.
-            x_shunt: The same states as the shunt model reads them
-                (:meth:`_shunt_state`), which the slack and its allowance use.
+            x_projected: The same states projected onto the committed topology's
+                constraint (:meth:`_projected_state`), which the slack and its
+                allowance use.
             u: Input values in ``input_vars`` order.
-            M: Numeric diode LCP matrix at ``(x_shunt, u)``.
-            q: Numeric diode LCP vector at ``(x_shunt, u)``.
+            M: Numeric diode LCP matrix at ``(x_projected, u)``.
+            q: Numeric diode LCP vector at ``(x_projected, u)``.
             candidate: Conduction mode of the LCP solution (positive currents).
             current: Conduction mode before the decision.
 
@@ -1263,7 +1269,7 @@ class ElectricalODE(ODE):
                 message names the diode entries.
         """
         slack = self._mode_slack(M, q, candidate)
-        band = self._slack_rounding_band(x_shunt, u, M, candidate, slack)
+        band = self._slack_rounding_band(x_projected, u, M, candidate, slack)
         if np.any(slack < -band):
             names = self._diode_entry_names()
             violated = [
@@ -2247,8 +2253,8 @@ class ElectricalODE(ODE):
             logging.debug("The committed diode modes still fit the original model; keeping them")
             return current
 
-        shunt_values = self._shunt_state(state_values)
-        M_np, q_np = self.compute_diode_lcp_matrices(shunt_values, input_values)
+        projected_values = self._projected_state(state_values)
+        M_np, q_np = self.compute_diode_lcp_matrices(projected_values, input_values)
         M_np = np.asarray(M_np, dtype=float)
         q_np = np.asarray(q_np, dtype=float).flatten()
 
@@ -2256,7 +2262,7 @@ class ElectricalODE(ODE):
             w, z, info = LCP(M_np, q_np, z_init=current).solve()
         except RuntimeError as exc:
             raise ValueError(
-                f"No consistent diode modes: {self._infeasible_diodes(M_np, q_np, shunt_values, input_values)} "
+                f"No consistent diode modes: {self._infeasible_diodes(M_np, q_np, projected_values, input_values)} "
                 f"(diode LCP solver: {exc})"
             ) from exc
 
@@ -2264,7 +2270,7 @@ class ElectricalODE(ODE):
         # within its rounding allowance as exact zeros, so a positive z is a current;
         # ties within rounding are decided against the original model.
         conducting = self._resolve_mode_ties(
-            state_values, shunt_values, input_values, M_np, q_np, z > 0.0, current
+            state_values, projected_values, input_values, M_np, q_np, z > 0.0, current
         )
 
         logging.debug(f"LCP solver converged in {info['pivots']} pivots")
