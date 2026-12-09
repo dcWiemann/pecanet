@@ -684,9 +684,8 @@ def test_diode_lcp_of_halfwave_rectifier_solves_to_the_ideal_current():
     """The diode LCP of V1 -> D1 -> R1 solves to the ideal ``i_D = V / R``.
 
     ``M`` and ``q`` both carry the factor ``1 / (1 + R / R_shunt)`` of the shunt
-    model the LCP is formulated on, so their entries depend on that shunt
-    resistance but their solution ``-q / M = V / R`` does not. Only the solution
-    is a property of the circuit.
+    model the LCP is formulated on, so the factor cancels in their solution
+    ``-q / M = V / R``: the circuit's own diode current at any shunt resistance.
     """
     model = ElectricalModel("halfwave")
     model.add_node(0, is_ground=True)
@@ -772,11 +771,9 @@ def test_cut_off_diode_turns_on_when_the_source_turns_forward():
 
     Blocking at i_L = 0 the diode carries no current and L1 is a dependent state,
     so only the source decides: update() keeps the diode blocking while V1
-    reverse-biases it and turns it on as soon as V1 turns forward. A residue of
-    the frozen inductor current (the integrator keeps it at its value from the
-    turn-off event) does not change the decision. How the decision is reached,
-    and the value of the diode's event function, are internal to the LCP and its
-    shunt model and are not asserted here.
+    reverse-biases it and turns it on as soon as V1 turns forward, for a residue
+    of the frozen inductor current as well (the integrator keeps that current at
+    its value from the turn-off event). The assertions are the committed modes.
     """
     ode = ElectricalODE(_diode_inductor_model("first_order_event"))
     ode.initialize()

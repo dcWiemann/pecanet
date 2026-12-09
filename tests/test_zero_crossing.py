@@ -222,9 +222,8 @@ def _vrd_engine(v_input: float):
 def test_blocking_diode_slack_changes_sign_with_its_bias():
     """A blocking diode's slack is positive while reverse biased, negative once forward biased.
 
-    Its sign is what decides the mode and locates the commutation. Its magnitude
-    is the reverse voltage of the shunt model, hence a function of that model's
-    shunt resistance, and no part of the contract.
+    The sign decides the mode and locates the commutation; the magnitude is the
+    reverse voltage of the shunt model, scaled by that model's shunt resistance.
     """
     engine = _vrd_engine(-5.0)
     ode: ElectricalODE = engine.electrical_ode
@@ -326,9 +325,9 @@ def test_bridge_turns_on_at_a_forward_bias_far_below_event_tol():
 
     The pair then carries a current far below any fixed resolution: a fixed LCP
     resolution of 1e-8 A zeroed it and left the pair blocking at a reverse
-    voltage of -2e-7 V, a mode that contradicts its own slack. Only the mode is
-    asserted; how much current the pair carries depends on the shunt resistance
-    of the LCP model.
+    voltage of -2e-7 V, a mode that contradicts its own slack. The assertion is
+    the committed mode; the current the pair carries scales with the shunt
+    resistance of the LCP model.
     """
     ode, model = _bridge_lc_ode()
     x = np.zeros(len(ode.state_vars))  # no choke current
@@ -562,11 +561,11 @@ def test_bridge_rectifier_commutes_in_pairs_at_exact_instants():
     five periods in 0.1 s: 20 in all, of which the turn-on at t = 0 is applied by
     the first update (``sin`` rises from zero there) and the other 19 are located.
 
-    The residual is not the root-finder error, which the half-wave test shows at
-    1e-12 V: the events are located on the LCP's shunt model, whose blocking pair
-    leaks ``v_C / R_shunt`` through the 1 Ohm series resistor and so shifts the
-    other pair's threshold by about that many volts (8e-6 V here). The tolerance
-    therefore bounds the regularisation error, not the root finder.
+    The tolerance bounds the regularisation error of the LCP's shunt model, on
+    which the events are located: its blocking pair leaks ``v_C / R_shunt``
+    through the 1 Ohm series resistor, which shifts the other pair's threshold by
+    about that many volts, 8e-6 V here. The root finder itself reaches machine
+    precision, as the half-wave test shows at 1e-12 V.
     """
     engine, result = _run(_bridge_rc_models(), t_end=0.1)
     names = result["event_names"]
