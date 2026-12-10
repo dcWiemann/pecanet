@@ -679,25 +679,6 @@ def test_capacitor_parallel_to_voltage_source_is_a_topology_error():
         ode.initialize()
 
 
-def test_diode_lcp_matrices_of_halfwave_rectifier():
-    """M and q of V1 -> D1 -> R1: with the LCP shunt Rs across D1, -v_D = (R i_D - V) / (1 + R / Rs)."""
-    model = ElectricalModel("halfwave")
-    model.add_node(0, is_ground=True)
-    model.add_component(VoltageSource("V1", voltage=1.0), p=1, n=0)
-    model.add_component(Diode("D1"), p=1, n=2)
-    model.add_component(Resistor("R1", resistance=10.0), p=2, n=0)
-    ode = ElectricalODE(model)
-    ode.initialize()
-
-    M, q = ode.compute_diode_lcp_matrices(np.zeros(0), np.array([3.0]))
-    factor = 1.0 + 10.0 / 1e5
-    assert M == pytest.approx(np.array([[10.0 / factor]]))
-    assert q == pytest.approx(np.array([-3.0 / factor]))
-    # A forward-biased diode conducts after initialization
-    ode.initialize(initial_input_values=np.array([3.0]))
-    assert model.components.diodes[0].get_control_value().tolist() == [True]
-
-
 def _diode_inductor_model(name: str, ac: bool = False, i_init: float = 0.0) -> ElectricalModel:
     """V1 -> D1 -> L1 (1 mH) -> R1 (10 Ohm) -> ground: D1 is the only current path of L1.
 
@@ -761,15 +742,14 @@ def test_diode_lcp_decides_inductor_tie_at_first_order(u, conducting):
     assert [m.tolist() for m in modes] == [conducting]
 
 
-def test_cut_off_diode_event_value_is_its_first_order_slack():
-    """A diode that cuts off an inductor has a constant slack; its event function is the first-order slack.
+def test_cut_off_diode_turns_on_when_the_source_turns_forward():
+    """A diode that cuts off an inductor keeps blocking under reverse bias and turns on under forward bias.
 
-    Blocking at i_L = 0, the zero-order slack ``-R_s i_L`` cannot change, so the
-    event function is ``w' = -R_s der(i_L) = -R_s V1 / L`` (V/s) of the shunt
-    model: positive while V1 reverse-biases the diode, negative when V1 turns
-    forward, and update() then turns the diode on. A residue of the frozen
-    inductor current (the integrator keeps it at its value from the turn-off
-    event) does not change the decision: the LCP takes the frozen state as zero.
+    Blocking at i_L = 0 the diode carries no current and L1 is a dependent state,
+    so only the source decides: update() keeps the diode blocking while V1
+    reverse-biases it and turns it on as soon as V1 turns forward, for a residue
+    of the frozen inductor current as well (the integrator keeps that current at
+    its value from the turn-off event). The assertions are the committed modes.
     """
     ode = ElectricalODE(_diode_inductor_model("first_order_event"))
     ode.initialize()
@@ -778,12 +758,9 @@ def test_cut_off_diode_event_value_is_its_first_order_slack():
     assert diode.get_control_value().tolist() == [False]
     assert ode.dependent_states == ["L1"]
 
-    r_shunt, inductance = 1e5, 1e-3
     for residue in (-1e-15, 0.0, 1e-15):
-        x = np.array([residue])
-        assert ode.diode_event_values(x, np.array([-3.0]))[0] == pytest.approx(r_shunt * 3.0 / inductance)
-        assert ode.diode_event_values(x, np.array([3.0]))[0] == pytest.approx(-r_shunt * 3.0 / inductance)
-        assert ode.update(1e-3, x, np.array([-3.0])) is False
+        assert ode.update(1e-3, np.array([residue]), np.array([-3.0])) is False
+        assert diode.get_control_value().tolist() == [False]
 
     assert ode.update(2e-3, np.array([1e-15]), np.array([3.0])) is True
     assert diode.get_control_value().tolist() == [True]

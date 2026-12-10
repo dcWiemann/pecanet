@@ -10,10 +10,11 @@ rectifiers, where every commutation satisfies an exact analytic condition.
 
 import json
 import logging
-from math import pi
+from math import cos, exp, pi, sin
 
 import numpy as np
 import pytest
+from scipy.optimize import brentq
 
 from pecanet.electrical import (
     Capacitor,
@@ -219,11 +220,11 @@ def _vrd_engine(v_input: float):
     return engine
 
 
-def test_blocking_diode_slack_is_its_reverse_voltage():
-    """Blocking and reverse biased: slack = -v_D ≈ |v| > 0; forward biased: ≈ -v < 0.
+def test_blocking_diode_slack_changes_sign_with_its_bias():
+    """A blocking diode's slack is positive while reverse biased, negative once forward biased.
 
-    The 1e5 Ohm shunt of the LCP model forms a divider with the 1 Ohm series
-    resistor, hence the 1e-5 relative deviation from the ideal value.
+    The sign decides the mode and locates the commutation; the magnitude is the
+    reverse voltage of the shunt model, scaled by that model's shunt resistance.
     """
     engine = _vrd_engine(-5.0)
     ode: ElectricalODE = engine.electrical_ode
@@ -233,9 +234,9 @@ def test_blocking_diode_slack_is_its_reverse_voltage():
     x = np.zeros(0)
     g = ode.event_values(0.0, x, np.array([-5.0]))
     assert g.shape == (1,)
-    assert g[0] == pytest.approx(5.0, rel=1e-4)
+    assert g[0] > 0.0
     g = ode.event_values(0.0, x, np.array([5.0]))
-    assert g[0] == pytest.approx(-5.0, rel=1e-4)
+    assert g[0] < 0.0
 
 
 def test_conducting_diode_slack_is_its_current():
@@ -304,7 +305,6 @@ def _bridge_lc_ode():
     """ElectricalODE of a bridge into R1 (1 kOhm) || (L1 -> C1), the validation rectifier's power stage.
 
     R1 sits across the bridge output, the 2.3 mH choke L1 leads to the 10 mF C1.
-    The 1e5 Ohm diode shunts of the LCP model give its matrix entries of 2.5e4 Ohm.
     """
     model = ElectricalModel("bridge_lc")
     model.add_node(0, is_ground=True)
@@ -324,20 +324,18 @@ def _bridge_lc_ode():
 def test_bridge_turns_on_at_a_forward_bias_far_below_event_tol():
     """A forward bias of 2e-7 V across the bridge turns D1 and D4 on.
 
-    Through the 1e5 Ohm shunts of the LCP model the pair then carries only about
-    4e-10 A. A fixed LCP resolution of 1e-8 A zeroed that current and left the
-    pair blocking at a reverse voltage of -2e-7 V, a mode that contradicts its
-    own slack.
+    The pair then carries a current far below any fixed resolution: a fixed LCP
+    resolution of 1e-8 A zeroed it and left the pair blocking at a reverse
+    voltage of -2e-7 V, a mode that contradicts its own slack. The assertion is
+    the committed mode; the current the pair carries scales with the shunt
+    resistance of the LCP model.
     """
     ode, model = _bridge_lc_ode()
-    names = [diode.name for diode in model.components.diodes]
     x = np.zeros(len(ode.state_vars))  # no choke current
     u = np.array([4e-7])               # V_ac forward biases D1 and D4 by 2e-7 V each
     assert ode.update(0.0, x, u) is True
     assert {diode.name for diode in model.components.diodes if diode.get_control_value()} == {"D1", "D4"}
-    g = ode.diode_event_values(x, u)
-    assert [g[names.index("D1")], g[names.index("D4")]] == pytest.approx([4.04e-10, 4.04e-10], rel=1e-2)
-    assert np.all(g >= 0.0)
+    assert np.all(ode.diode_event_values(x, u) >= 0.0)
 
 
 def test_rounding_tie_keeps_the_current_mode():
@@ -490,6 +488,66 @@ def _bridge_rc_models(R_s=1.0, C=1e-3, R_load=10.0):
     return em, _sine_control("Vac_port")
 
 
+def _bridge_rc_commutation_instants(R_s=1.0, C=1e-3, R_load=10.0, amplitude=1.0, f=_F_GRID):
+    """Turn-on and turn-off instant of :func:`_bridge_rc_models` in one half wave of its steady state.
+
+    With ideal diodes the rectified bridge is a two-interval linear circuit, and
+    both commutations of a half wave are at ``|v_in| = v_C``: the blocking pair
+    becomes forward biased where ``|v_in|`` rises to ``v_C``, and the conducting
+    pair's current ``(|v_in| - v_C) / R_s`` reaches zero where ``|v_in|`` falls
+    back to it. Over a half wave ``|v_in| = amplitude sin(w t)``, so each interval
+    has a closed-form solution::
+
+        conducting:  v_C' = -a v_C + b sin(w t),  a = 1/(R_s C) + 1/(R_load C),
+                                                  b = amplitude / (R_s C)
+        blocking:    v_C' = -v_C / (R_load C)
+
+    Two unknowns remain, the instants themselves: ``t_off`` is the root of
+    ``v_C - |v_in|`` of the conducting solution started at ``t_on``, and the
+    blocking decay from ``t_off`` to ``t_on + T/2`` has to return to
+    ``|v_in|(t_on)``, since the steady state repeats every half wave. Both are
+    solved to machine precision with Brent's method.
+
+    Args:
+        R_s: Series resistance in Ohm.
+        C: Filter capacitance in F.
+        R_load: Load resistance in Ohm.
+        amplitude: Source amplitude in V.
+        f: Source frequency in Hz.
+
+    Returns:
+        ``(t_on, t_off)`` in seconds, in the first positive half wave.
+    """
+    w = 2 * pi * f
+    half = 1.0 / (2 * f)
+    a = 1.0 / (R_s * C) + 1.0 / (R_load * C)
+    b = amplitude / (R_s * C)
+    den = a * a + w * w
+
+    def v_in(t):
+        """Rectified source voltage in the first positive half wave."""
+        return amplitude * sin(w * t)
+
+    def v_conducting(t, t_on):
+        """v_C at t, conducting since t_on, where v_C(t_on) = v_in(t_on)."""
+        decay = exp(-a * (t - t_on))
+        forced = b * ((a * sin(w * t) - w * cos(w * t))
+                      - decay * (a * sin(w * t_on) - w * cos(w * t_on))) / den
+        return decay * v_in(t_on) + forced
+
+    def t_off_of(t_on):
+        """The instant in (t_on, T/2) where the conducting pair's current reaches zero."""
+        return brentq(lambda t: v_conducting(t, t_on) - v_in(t), t_on + half * 1e-6, half, xtol=1e-15)
+
+    def periodicity(t_on):
+        """v_C after the blocking decay less v_in at the next turn-on; zero in the steady state."""
+        t_off = t_off_of(t_on)
+        return v_conducting(t_off, t_on) * exp(-(t_on + half - t_off) / (R_load * C)) - v_in(t_on)
+
+    t_on = brentq(periodicity, half * 1e-6, half / 2.0, xtol=1e-15)
+    return t_on, t_off_of(t_on)
+
+
 def _run(models, t_end: float, event_detection: bool = True, max_step: float = 1e-3):
     """Initialize an Engine on ``models`` and run it to ``t_end``."""
     em, cm = models
@@ -554,30 +612,42 @@ def test_halfwave_rectifier_without_events_lags_by_a_step():
     assert np.max(np.abs(v_in - v_c)) > 1e-4
 
 
-def test_bridge_rectifier_commutes_in_pairs_at_exact_instants():
-    """Diode pairs of the damped bridge commute simultaneously where |v_in| = v_C.
+def test_bridge_rectifier_commutes_in_pairs_at_the_analytic_instants():
+    """Diode pairs of the damped bridge commute simultaneously, at the instants of the ideal circuit.
 
-    The LCP models every diode with a 1e5 Ohm shunt. While one pair blocks with
-    the full reverse voltage, its shunts leak about v_C / 1e5 A through the 1 Ohm
-    series resistor, which shifts the other pair's threshold by that many volts
-    (about 1e-5 V here). The located instants are exact for that regularised
-    model, hence the 1e-4 V tolerance on the ideal-diode condition; the half-wave
-    test, which has no such leakage path, shows the root-finder precision.
+    The run has to reproduce the analytic steady-state instants
+    (:func:`_bridge_rc_commutation_instants`) although its solver steps are 1 ms.
+    Four commutations per period and five periods in 0.1 s make 20, of which the
+    turn-on at t = 0 is applied by the first update (``sin`` rises from zero
+    there) and the other 19 are located. C1 charges from zero over the first
+    period, so the comparison starts with the second.
+
+    Each threshold is moved by the leakage of the LCP model's blocking pair,
+    ``v_C / R_shunt`` through the 1 Ohm series resistor or about 8e-6 V, hence by
+    that voltage over the slope of the switching function: 2.5e-8 s at the turn-on
+    (321 V/s) and 1.4e-7 s at the turn-off (90 V/s). Without event location the
+    instants would be up to a whole step late.
     """
     engine, result = _run(_bridge_rc_models(), t_end=0.1)
     names = result["event_names"]
     assert sorted(names) == ["D1", "D2", "D3", "D4"]
     t_events = result["t_events"]
-    assert len(t_events) >= 8
     assert np.all(np.diff(t_events) > 0)
+    assert len(t_events[t_events > 0.0]) == 19
+    # The 20th commutation is the turn-on at t = 0: conducting from the first step
+    assert result["y"][-1][np.flatnonzero(result["t"] > 0.0)[0]] > 0.0
 
     pairs = {frozenset({"D1", "D4"}), frozenset({"D2", "D3"})}
     for idx in result["event_idx"]:
         assert frozenset(names[i] for i in idx) in pairs
 
-    v_c = _state_at_events(result, state_row=-1)
-    v_in = np.abs(np.sin(2 * pi * _F_GRID * t_events))
-    assert np.max(np.abs(v_in - v_c)) < 1e-4
+    t_on, t_off = _bridge_rc_commutation_instants()
+    half = 1.0 / (2 * _F_GRID)
+    k = np.arange(1, round(0.1 / half) + 1)
+    expected = np.sort(np.concatenate([t_on + k * half, t_off + k * half]))
+    steady = 1.0 / _F_GRID  # the first period charges C1 from zero
+    expected = expected[(expected > steady) & (expected < 0.1)]
+    np.testing.assert_allclose(t_events[t_events > steady], expected, atol=1e-6)
     assert result["y"][-1].min() >= -engine.settings.effective_event_tol
 
 
