@@ -217,15 +217,34 @@
   (or the first update) would make a dependent state jump (`x != P x` beyond `ElectricalODE.continuity_atol`, set to the
   engine's `abs_tol`). A diode LCP without solution raises `ValueError` naming the diode entries (no "all
   blocking" fallback).
-- Diode LCP ties (current and reverse voltage both within rounding of zero) whose slack depends on the states
-  only are decided by the first-order LCP (`_first_order_modes`: `w' = S z' + W_x der(x)`, with the shunt
-  model's `der(x) = E z + F [x; u]`), e.g. a diode in series with an inductor at `i_L = 0` conducts exactly when
-  forward-biased; other ties keep their mode, unless that mode's topology fails the sanity checks: then the
-  undecided ties take a mode whose topology passes (`_admissible_tie_modes`: all conducting, else all blocking).
-  A tie is a unique but degenerate LCP solution (current and reverse voltage both zero, e.g. at `x = 0, u = 0`),
-  which satisfies both modes. A blocking entry whose slack depends only on states its topology
-  holds constant ("degenerate") has its first-order slack (V/s) as event function. During a run the LCP takes
-  the states as consistent with the committed topology (`_lcp_state`: `x = P x`).
+- The original model decides the diode modes, the LCP proposes them. `_detect_diode_states_lcp` first tests the
+  committed modes against the original model (`_mode_feasible`) and keeps them when they still fit it; only when
+  they do not is the LCP solved. A mode combination fits when its own topology can be committed (it passes the
+  sanity checks and its equations determine the derivatives, outputs and dependent states - two antiparallel
+  diodes conducting do not), the states and inputs satisfy what that topology imposes on them (a dependent
+  state must follow from the independent ones, an implied equation such as `I1 = 0` for a cut-off current
+  source must hold), and every entry satisfies the sign condition of its mode: `i_D >= 0` conducting, `v_D <= 0`
+  blocking, no condition where the equations leave that quantity open (the voltage split of blocking diodes in
+  series, the current split of conducting diodes in parallel). The tests allow the rounding of the terms the
+  value was computed from and at least `continuity_atol`, since diode currents and dependent states are states
+  and carry the integrator's resolution. `_mode_feasibility` solves each combination's tableau once and caches
+  the maps, so a test is a few matrix-vector products.
+- An LCP solution is a tie in an entry whose current and reverse voltage are both within rounding of zero (e.g.
+  at `x = 0, u = 0`): it satisfies both modes, so the LCP does not decide it, and the shunt model cannot - a
+  diode carrying an inductor's only current path has `w = R_shunt (i_D - i_L) = 0` for every source value,
+  because its shunt resistor carries the inductor current. `_feasible_tie_modes` takes the first combination of
+  the tie entries that fits the original model, in order of preference: the committed modes, then the
+  combinations by rising number of conducting ties (so a tie conducts only where nothing with fewer conducting
+  ties fits, which decides a three-phase diode at `[+3, -3, +3] V` as a and c conducting, b blocking). The
+  combinations are enumerated up to `MAX_EXHAUSTIVE_TIE_ENTRIES` tie entries; beyond that the committed modes,
+  all blocking, the candidate and all conducting are tried. For the diode in series with an inductor at
+  `i_L = 0` the original model has `der(i_L) = 0`, hence `v_L = 0` and `v_D = V1`: blocking contradicts
+  `v_D <= 0` as soon as the source turns positive, so the diode turns on there, with no first-order reasoning.
+- Everything evaluated on the shunt model (`diode_event_values`, its rounding band, `M` and `q`) takes the
+  states as consistent with the committed topology (`_projected_state`: `x = P x`): the shunt model reads a frozen
+  inductor current's residue as a diode voltage of `R_shunt i_L`, which would report a healthy blocking diode
+  for the rest of the interval. That is the topology's constraint on its own states, not a mode decision -
+  `_mode_feasible` tests the states as they are.
 - `LCP` (Lemke, `pecanet/electrical/lcp.py`): when the artificial variable ties in the minimum-ratio test, it leaves the basis
   (degenerate LCPs such as antiparallel diodes otherwise end in ray termination).
 - Symbolic views for debugging only: `symbolic_tableau_equations()`, `symbolic_circuit_solution()`,
