@@ -12,6 +12,7 @@ from sympy.abc import t
 from pecanet.electrical.tableau import COMPONENT, CURRENT, CUTSET, KCL, KVL, REFERENCE, VOLTAGE
 from pecanet.electrical import (
     CircuitTopologyError,
+    Ammeter,
     Capacitor,
     CurrentSource,
     Diode,
@@ -1160,3 +1161,149 @@ def test_elec_ode_x_init_is_the_electrical_model_list():
     ode.initialize()
     assert ode.state_vars == [*inductor.current_var, *capacitor.voltage_var]
     assert ode.x_init == em.x_init == [0.5, 2.0]
+
+
+def _negative_resistance_model(name: str, resistance: float, inductance: float = None) -> ElectricalModel:
+    """V1 (10 V) -> R1 (``resistance``) -> [L1 (``inductance``)] -> AM1 -> ground.
+
+    ``resistance`` may be negative: a resistor is a linear component with
+    ``v = R i`` for any R, so a negative one feeds the circuit instead of
+    loading it. The ammeter measures the current driven through the branch.
+    """
+    model = ElectricalModel(name)
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource("V1", voltage=10.0), p=1, n=0)
+    model.add_component(Resistor("R1", resistance), p=1, n=2)
+    if inductance is None:
+        model.add_component(Ammeter(name="AM1"), p=2, n=0)
+    else:
+        model.add_component(Inductor("L1", inductance), p=2, n=3)
+        model.add_component(Ammeter(name="AM1"), p=3, n=0)
+    return model
+
+
+@pytest.mark.parametrize("resistance, expected_current", [(5.0, 2.0), (-5.0, -2.0)])
+def test_negative_resistance_reverses_the_measured_current(resistance, expected_current):
+    """A voltage source across a negative resistor drives the current backwards.
+
+    Ohm's law ``v = R i`` holds for a negative R as well, so the 10 V source
+    across R1 = -5 Ohm drives i = 10 / -5 = -2 A: the branch feeds the source
+    instead of drawing from it. The resistive circuit has no state, so the
+    ammeter reading is the single entry of D.
+    """
+    ode = ElectricalODE(_negative_resistance_model("neg_r_dc", resistance))
+    ode.initialize()
+    ode.update(0.0, np.zeros(0), np.array([10.0]))
+
+    _, _, _, D = ode.state_space
+    assert D.shape == (1, 1)
+    assert D[0, 0] == pytest.approx(1.0 / resistance, rel=1e-12)
+    assert D[0, 0] * 10.0 == pytest.approx(expected_current, rel=1e-12)
+
+
+@pytest.mark.parametrize("resistance, expected_current", [(5.0, 2.0), (-5.0, -2.0)])
+def test_negative_resistance_simulates_as_a_resistive_branch(resistance, expected_current):
+    """The engine runs the stateless negative-resistance circuit and records i = V / R."""
+    engine = Engine(_negative_resistance_model("neg_r_sim", resistance))
+    engine.initialize()
+    engine.settings.max_step_size = 1e-3
+    result = engine.run_simulation(t_span=(0.0, 1e-2))
+
+    assert result["success"]
+    # out: column 0 is the time, the remaining columns the outputs in output order.
+    assert engine.electrical_ode.output_vars == engine.electrical_model.components.output_vars
+    currents = np.asarray(result["out"])[:, 1]
+    np.testing.assert_allclose(currents, expected_current, rtol=1e-12)
+
+
+def test_negative_resistance_in_series_with_a_positive_one_adds_up():
+    """Resistances in series add, negative ones included: i = V / (R1 + R2).
+
+    R1 = 10 Ohm and R2 = -4 Ohm leave 6 Ohm, so the 12 V source drives 2 A.
+    """
+    model = ElectricalModel("neg_r_series")
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource("V1", voltage=12.0), p=1, n=0)
+    model.add_component(Resistor("R1", 10.0), p=1, n=2)
+    model.add_component(Resistor("R2", -4.0), p=2, n=3)
+    model.add_component(Ammeter(name="AM1"), p=3, n=0)
+
+    ode = ElectricalODE(model)
+    ode.initialize()
+    ode.update(0.0, np.zeros(0), np.array([12.0]))
+
+    _, _, _, D = ode.state_space
+    assert D[0, 0] * 12.0 == pytest.approx(2.0, rel=1e-12)
+
+
+def test_negative_resistance_cancelling_a_positive_one_leaves_the_current_undetermined():
+    """R1 + R2 = 0 in series with a voltage source: the equations have no unique solution.
+
+    The branch has zero resistance across a non-zero source voltage, so the
+    tableau is singular: ``initialize()`` already compiles the topology, and the
+    solver names the variables it cannot determine (among them the ammeter
+    current, which the ODE requires) instead of returning a value.
+    """
+    model = ElectricalModel("neg_r_cancel")
+    model.add_node(0, is_ground=True)
+    model.add_component(VoltageSource("V1", voltage=12.0), p=1, n=0)
+    model.add_component(Resistor("R1", 10.0), p=1, n=2)
+    model.add_component(Resistor("R2", -10.0), p=2, n=3)
+    model.add_component(Ammeter(name="AM1"), p=3, n=0)
+
+    ode = ElectricalODE(model)
+    with pytest.raises(ValueError, match=r"Could not solve circuit equations.*neg_r_cancel__AM1__i"):
+        ode.initialize()
+
+
+def test_negative_resistance_with_an_inductor_grows_exponentially():
+    """An RL branch with R < 0 has a positive eigenvalue: the current runs away.
+
+    ``L der(i) = V - R i`` gives ``i(t) = V/R (1 - exp(-R t / L))``, which for
+    V = 10 V, R = -5 Ohm and L = 1 H is ``-2 (1 - exp(5 t))`` from i(0) = 0.
+    The state equation is checked against -R/L and V/L, the simulation against
+    that solution.
+    """
+    engine = Engine(_negative_resistance_model("neg_r_rl", -5.0, inductance=1.0))
+    engine.initialize()
+    engine.settings.max_step_size = 1e-3
+    result = engine.run_simulation(t_span=(0.0, 1.0))
+
+    assert result["success"]
+    A, B, _, _ = engine.electrical_ode.state_space
+    np.testing.assert_allclose(A, np.array([[5.0]]), rtol=1e-12)
+    np.testing.assert_allclose(B, np.array([[1.0]]), rtol=1e-12)
+
+    times = np.asarray(result["t"])
+    currents = np.asarray(result["y"])[0]
+    expected = -2.0 * (1.0 - np.exp(5.0 * times))
+    np.testing.assert_allclose(currents, expected, rtol=1e-6)
+
+
+def test_current_source_feeding_parallel_positive_and_negative_resistances():
+    """A negative resistor in parallel with a positive one: R1 || R2 = R1 R2 / (R1 + R2).
+
+    I1 = 3 A into R1 = 10 Ohm parallel to R2 = -20 Ohm sees 20 Ohm, so the node
+    sits at 60 V, R1 draws 6 A and R2 delivers -3 A; the two currents add up to
+    the source current.
+    """
+    model = ElectricalModel("neg_r_parallel")
+    model.add_node(0, is_ground=True)
+    model.add_component(CurrentSource("I1", current=3.0), p=0, n=1)
+    model.add_component(Resistor("R1", 10.0), p=1, n=2)
+    model.add_component(Ammeter(name="AM1"), p=2, n=0)
+    model.add_component(Resistor("R2", -20.0), p=1, n=3)
+    model.add_component(Ammeter(name="AM2"), p=3, n=0)
+    model.add_component(Voltmeter(name="VM1"), p=1, n=0)
+
+    ode = ElectricalODE(model)
+    ode.initialize()
+    ode.update(0.0, np.zeros(0), np.array([3.0]))
+
+    _, _, _, D = ode.state_space
+    idx = ode.outputs.name_to_idx_map
+    readings = {name: D[idx[name], 0] * 3.0 for name in ("VM1", "AM1", "AM2")}
+    assert readings["VM1"] == pytest.approx(60.0, rel=1e-12)
+    assert readings["AM1"] == pytest.approx(6.0, rel=1e-12)
+    assert readings["AM2"] == pytest.approx(-3.0, rel=1e-12)
+    assert readings["AM1"] + readings["AM2"] == pytest.approx(3.0, rel=1e-12)
